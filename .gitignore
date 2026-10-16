@@ -5,3 +5,11 @@ tags
 openjdk/build/
 compile_commands.json
 wb.jar
+
+# eBPF
+ebpf/build/
+ebpf/lib/
+ebpf/ebpf_tracing/vmlinux.h
+ebpf/loader/load_bpf_setup
+ebpf/test/build/
+#-----

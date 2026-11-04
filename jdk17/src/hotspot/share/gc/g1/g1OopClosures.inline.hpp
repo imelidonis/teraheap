@@ -363,6 +363,40 @@ inline void G1ScanCardClosure::do_oop_work(T* p) {
   }
 }
 
+#ifdef TERA_CARDS
+template <class T>
+inline void G1ScanCardClosure::do_h2_oop_work(T* p) {
+  assert(EnableTeraHeap && Universe::teraHeap()->is_in_h2(p), "only H2 fields");
+  T o = RawAccess<>::oop_load(p);
+  if (CompressedOops::is_null(o)) {
+    return;
+  }
+  oop obj = CompressedOops::decode_not_null(o);
+
+  // The object moved to H2 in this pause: th_ref_update grouped the
+  // reference
+  if (Universe::teraHeap()->is_in_h2(obj)) {
+    return;
+  }
+
+  const G1HeapRegionAttr region_attr = _g1h->region_attr(obj);
+  if (region_attr.is_in_cset()) {
+    prefetch_and_push(p, obj);
+    return;
+  }
+
+  // The slot was remembered more than once (the card walk scans a non-array
+  // object whole and the mixed GC set scan scans again the objects that
+  // overlap its first card), and an earlier copy of it already moved obj
+  // and updated the slot; or obj is still in an optional region. Tag the
+  // H2 card for where obj is now, as the H2 card scan does. Never the H1
+  // remembered set path: p is not in an H1 region.
+  _g1h->th_card_table()->inline_write_ref_field_gc((void*) p, obj,
+      !(_g1h->is_in_young(obj) || _g1h->heap_region_containing(obj)->is_humongous()));
+  handle_non_cset_obj_common(region_attr, p, obj);
+}
+#endif
+
 
 #ifdef TERA_CARDS
 
@@ -511,7 +545,11 @@ inline void G1ScanRSForOptionalClosure::do_oop_work(T* p) {
 #ifdef TERA_MAINTENANCE
   // h2->h1
   if (EnableTeraHeap && Universe::teraHeap()->is_in_h2(p)) {
+#ifdef TERA_CARDS
+    _scan_cl->do_h2_oop_work(p);
+#else
     _scan_cl->do_oop_work(p);
+#endif
     _scan_cl->trim_queue_partially();
 
     return;

@@ -82,6 +82,11 @@ public:
     G1ScanClosureBase(g1h, pss) { }
 
   template <class T> void do_oop_work(T* p);
+#ifdef TERA_CARDS
+  // A field of an H2 object that was remembered as a reference into an
+  // optional region, before that region is evacuated
+  template <class T> void do_h2_oop_work(T* p);
+#endif
   virtual void do_oop(narrowOop* p) { do_oop_work(p); }
   virtual void do_oop(oop* p)       { do_oop_work(p); }
 };

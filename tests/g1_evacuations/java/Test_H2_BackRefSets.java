@@ -15,7 +15,10 @@ import jdk.teraheap.TeraHeap;
 //    of the object header for an instance field)
 //  - stores of young H1 objects that are promoted later
 //  - mixed GCs that move the old targets to other old regions (their
-//    regions are half garbage)
+//    regions are mostly garbage, so mixed GCs collect them first). The
+//    first half of the nodes points only to old objects, so their cards
+//    are old: with -XX:+TeraBackRefRemSetScan only the back-reference
+//    sets lead the mixed GCs to them
 //  - a Full GC in the middle (the sets become valid again at the next
 //    concurrent-start pause)
 // At the end every H2 slot must still point to the object stored in it.
@@ -79,13 +82,13 @@ public class Test_H2_BackRefSets {
     if (enabled)
       check(inH2 > 0 && TeraHeap.isInH2(arr), "the H2 data is in H2");
 
-    // Old H1 targets, each next to a filler that dies once the targets are
-    // old: their regions are half garbage, so mixed GCs move the targets
+    // Old H1 targets, each next to a 1KB filler that dies once the targets
+    // are old: their regions are mostly garbage, so mixed GCs move them
     final Target[] olds = new Target[OLDS];
     ArrayList<byte[]> fillers = new ArrayList<>();
     for (int i = 0; i < OLDS; i++) {
       olds[i] = new Target(i);
-      fillers.add(new byte[64]);
+      fillers.add(new byte[1024]);
     }
     GC.gc();
     GC.gc();
@@ -99,10 +102,13 @@ public class Test_H2_BackRefSets {
     java.util.Arrays.fill(expB, Long.MIN_VALUE);
     java.util.Arrays.fill(expArr, Long.MIN_VALUE);
 
+    // Nodes [0, NODES/2) get only old objects (their cards are old), nodes
+    // [NODES/2, NODES) only young ones (their cards are young)
+    final int HALF = NODES / 2;
     long nextYoung = 1L << 40;
     for (int round = 0; round < ROUNDS; round++) {
       for (int s = 0; s < STORES; s++) {
-        final int n = rnd.nextInt(NODES);
+        final int n = rnd.nextInt(HALF);
         final int o = rnd.nextInt(OLDS);
         switch (rnd.nextInt(5)) {
           case 0: case 1:              // H2 field -> old object
@@ -111,8 +117,8 @@ public class Test_H2_BackRefSets {
             break;
           case 2: {                    // H2 field -> young object
             final long id = nextYoung++;
-            nodes[n].b = new Target(id);
-            expB[n] = id;
+            nodes[HALF + n].b = new Target(id);
+            expB[HALF + n] = id;
             break;
           }
           case 3: {                    // H2 array element -> old object

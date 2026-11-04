@@ -668,6 +668,287 @@ void G1TeraBackRefs::print_stats() {
 }
 
 //------------------------------------------------------------------------
+// Mixed GCs: scan the old cards of the collection set's sets
+// (TeraBackRefRemSetScan)
+//------------------------------------------------------------------------
+
+bool                          G1TeraBackRefScan::_active         = false;
+G1TeraBackRefScan::CardList*  G1TeraBackRefScan::_todo           = NULL;
+G1TeraBackRefScan::CardList*  G1TeraBackRefScan::_done           = NULL;
+volatile int                  G1TeraBackRefScan::_next           = 0;
+HeapWord*                     G1TeraBackRefScan::_h2_top         = NULL;
+uint                          G1TeraBackRefScan::_cset_listed    = 0;
+const char*                   G1TeraBackRefScan::_mode           = "OFF";
+size_t                        G1TeraBackRefScan::_initial_cards  = 0;
+size_t                        G1TeraBackRefScan::_optional_cards = 0;
+double                        G1TeraBackRefScan::_list_ms        = 0.0;
+
+static HeapWord* card_addr(uint32_t card) {
+  return (HeapWord*) (Universe::teraHeap()->h2_start_addr() + ((size_t) card << TERA_CARD_SIZE));
+}
+
+static bool card_is_old(PSCardTable* ct, uint32_t card) {
+  return PSCardTable::card_is_oldgen(*ct->byte_for(card_addr(card)));
+}
+
+static bool sorted_contains(const GrowableArrayCHeap<uint32_t, mtGC>* list, uint32_t card) {
+  int lo = 0, hi = list->length();
+  while (lo < hi) {
+    const int mid = lo + (hi - lo) / 2;
+    if (list->at(mid) < card) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo < list->length() && list->at(lo) == card;
+}
+
+// True if a region the closure visits has a set of the form All
+class G1TeraBackRefAllSetClosure : public HeapRegionClosure {
+public:
+  bool _found;
+  G1TeraBackRefAllSetClosure() : _found(false) { }
+  bool do_heap_region(HeapRegion* hr) {
+    if (hr->is_old()) {
+      const G1TeraBackRefCardSet* const set = G1TeraBackRefs::set_or_null(hr->hrm_index());
+      if (set != NULL && set->form() == G1TeraBackRefCardSet::All) {
+        _found = true;
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+// Adds the old cards of the sets of the collection set's old regions,
+// from entry 'from' on, to 'out'
+class G1TeraBackRefListClosure : public HeapRegionClosure {
+  const uint _from;
+  uint _index;
+  PSCardTable* const _ct;
+  const uint32_t _top_card;     // cards at or above it hold no object yet
+  const GrowableArrayCHeap<uint32_t, mtGC>* const _done;
+  GrowableArrayCHeap<uint32_t, mtGC>* const _out;
+
+  void add(uint32_t card) {
+    if (card < _top_card && card_is_old(_ct, card) && !sorted_contains(_done, card)) {
+      _out->append(card);
+    }
+  }
+
+public:
+  G1TeraBackRefListClosure(uint from, PSCardTable* ct, uint32_t top_card,
+                           const GrowableArrayCHeap<uint32_t, mtGC>* done,
+                           GrowableArrayCHeap<uint32_t, mtGC>* out) :
+    _from(from), _index(0), _ct(ct), _top_card(top_card), _done(done), _out(out) { }
+
+  uint count() const { return _index; }
+
+  bool do_heap_region(HeapRegion* hr) {
+    const uint i = _index++;
+    if (i < _from || !hr->is_old()) {
+      return false;
+    }
+    const G1TeraBackRefCardSet* const set = G1TeraBackRefs::set_or_null(hr->hrm_index());
+    if (set == NULL) {
+      return false;
+    }
+    switch (set->form()) {
+      case G1TeraBackRefCardSet::Sparse: {
+        const uint32_t* const cards = set->sparse_cards();
+        for (uint k = 0; k < set->sparse_length(); k++) {
+          add(cards[k]);
+        }
+        break;
+      }
+      case G1TeraBackRefCardSet::Coarse: {
+        const size_t chunks = set->chunk_words() * BitsPerWord;
+        for (size_t c = 0; c < chunks; c++) {
+          if (set->chunk_is_set(c)) {
+            const uint32_t first = (uint32_t) (c << G1TeraBackRefCardSet::chunk_card_shift);
+            for (uint32_t k = 0; k < ((uint32_t) 1 << G1TeraBackRefCardSet::chunk_card_shift); k++) {
+              add(first + k);
+            }
+          }
+        }
+        break;
+      }
+      case G1TeraBackRefCardSet::All:
+        ShouldNotReachHere();   // such a pause falls back to the full walk
+        break;
+    }
+    return false;
+  }
+};
+
+void G1TeraBackRefScan::list_cards(G1CollectionSet* cset) {
+  const Ticks start = TeraHeapStatistics ? Ticks::now() : Ticks();
+  if (_todo == NULL) {
+    _todo = new CardList(0);
+    _done = new CardList(0);
+  }
+  _todo->trunc_to(0);
+
+  const uint32_t top_card = G1TeraBackRefs::card_index(_h2_top) + 1;
+  G1TeraBackRefListClosure cl(_cset_listed, G1CollectedHeap::heap()->th_card_table(), top_card, _done, _todo);
+  cset->iterate(&cl);
+  _cset_listed = cl.count();
+
+  // Sorted and unique: a card in several sets is scanned once
+  if (_todo->length() > 1) {
+    QuickSort::sort(_todo->adr_at(0), (size_t) _todo->length(),
+                    [](uint32_t x, uint32_t y) { return x < y ? -1 : (x > y ? 1 : 0); }, false);
+    uint32_t* const a = _todo->adr_at(0);
+    int k = 1;
+    for (int i = 1; i < _todo->length(); i++) {
+      if (a[i] != a[k - 1]) {
+        a[k++] = a[i];
+      }
+    }
+    _todo->trunc_to(k);
+  }
+  _next = 0;
+
+  if (TeraHeapStatistics) {
+    _list_ms += (Ticks::now() - start).seconds() * 1000.0;
+  }
+}
+
+void G1TeraBackRefScan::begin_pause(G1CollectionSet* cset, bool mixed) {
+  _active = false;
+  _mode = "OFF";
+  _initial_cards = 0;
+  _optional_cards = 0;
+  _list_ms = 0.0;
+  if (!TeraBackRefRemSetScan || !mixed) {
+    return;
+  }
+  if (!G1TeraBackRefs::is_recording()) {
+    _mode = "FALLBACK_NOT_VALID";
+    return;
+  }
+  if (Universe::teraHeap()->h2_is_empty()) {
+    _mode = "H2_EMPTY";
+    return;
+  }
+
+  // A set of the form All in the collection set, or among the optional
+  // regions, means scanning every old card: do it with the full walk
+  G1TeraBackRefAllSetClosure all;
+  cset->iterate(&all);
+  if (!all._found) {
+    cset->iterate_optional(&all);
+  }
+  if (all._found) {
+    _mode = "FALLBACK_ALL_SET";
+    return;
+  }
+
+  // The H2 top now, before this pause moves objects to H2 (the same top
+  // the card walk uses)
+  _h2_top = (HeapWord*) Universe::teraHeap()->h2_top_addr();
+  _cset_listed = 0;
+  if (_done != NULL) {
+    _done->trunc_to(0);
+  }
+  list_cards(cset);
+  _initial_cards = (size_t) _todo->length();
+  _mode = "SETS";
+  _active = true;
+}
+
+bool G1TeraBackRefScan::was_listed(uint32_t card) {
+  return _todo != NULL && (sorted_contains(_todo, card) || sorted_contains(_done, card));
+}
+
+bool G1TeraBackRefScan::prepare_increment(G1CollectionSet* cset) {
+  assert(_active, "only when the pause scans the sets");
+  // The cards scanned so far are not scanned again
+  for (int i = 0; i < _todo->length(); i++) {
+    _done->append(_todo->at(i));
+  }
+  if (_done->length() > 1) {
+    QuickSort::sort(_done->adr_at(0), (size_t) _done->length(),
+                    [](uint32_t x, uint32_t y) { return x < y ? -1 : (x > y ? 1 : 0); }, false);
+  }
+  list_cards(cset);
+  _optional_cards += (size_t) _todo->length();
+  return _todo->length() > 0;
+}
+
+void G1TeraBackRefScan::scan(H2ToH1Closure* cl, uint worker_id) {
+  assert(_active, "only when the pause scans the sets");
+  PSCardTable* const ct = G1CollectedHeap::heap()->th_card_table();
+  TeraHeap* const th = Universe::teraHeap();
+  const uint32_t stripe = (uint32_t) th->h2_stripe_cards();
+  const int len = _todo->length();
+  const uint32_t* const cards = len > 0 ? _todo->adr_at(0) : NULL;
+  size_t scanned = 0, skipped = 0;
+
+  while (true) {
+    const int i0 = Atomic::fetch_and_add(&_next, cards_per_claim);
+    if (i0 >= len) {
+      break;
+    }
+    const int i1 = MIN2(i0 + cards_per_claim, len);
+
+    int i = i0;
+    while (i < i1) {
+      // A card the walk re-tagged (it was dirty or young) or that holds
+      // no back reference any more is not old now: skip it
+      if (!card_is_old(ct, cards[i])) {
+        skipped++;
+        i++;
+        continue;
+      }
+      // A run of cards next to each other, all old, in one H2 region
+      int j = i + 1;
+      while (j < i1 && cards[j] == cards[j - 1] + 1 && cards[j] % stripe != 0 && card_is_old(ct, cards[j])) {
+        j++;
+      }
+      HeapWord* const run_start = card_addr(cards[i]);
+      if (th->check_if_valid_object(run_start)) {
+        CardTable::CardValue* const first = ct->byte_for(run_start);
+        ct->h2_scan_card_range(cl, first, first + (j - i), NULL, NULL, (oop*) _h2_top);
+      }
+      scanned += (size_t) (j - i);
+      i = j;
+    }
+  }
+
+  if (TeraHeapStatistics) {
+    G1TeraBackRefs::_stats[worker_id].set_cards_scanned += scanned;
+    G1TeraBackRefs::_stats[worker_id].set_cards_skipped += skipped;
+  }
+}
+
+void G1TeraBackRefScan::end_pause() {
+  if (TeraHeapStatistics && TeraBackRefRemSetScan && strcmp(_mode, "OFF") != 0) {
+    size_t scanned = 0, skipped = 0;
+    for (uint i = 0; i < G1TeraBackRefs::_num_buffers; i++) {
+      scanned += G1TeraBackRefs::_stats[i].set_cards_scanned;
+      skipped += G1TeraBackRefs::_stats[i].set_cards_skipped;
+    }
+    thlog_or_tty->print_cr("[SHRS][SCAN] | MODE = %s | LISTED_CARDS = " SIZE_FORMAT " | OPTIONAL_CARDS = " SIZE_FORMAT
+                           " | SCANNED = " SIZE_FORMAT " | SKIPPED = " SIZE_FORMAT " | LIST_MS = %.3f",
+                           _mode, _initial_cards, _optional_cards, scanned, skipped, _list_ms);
+  }
+  if (_todo != NULL) {
+    // Keep the memory of small lists between pauses
+    if (_todo->max_length() > (1 << 16)) {
+      _todo->clear_and_deallocate();
+      _done->clear_and_deallocate();
+    } else {
+      _todo->trunc_to(0);
+      _done->trunc_to(0);
+    }
+  }
+  _active = false;
+  _mode = "OFF";
+}
+
+//------------------------------------------------------------------------
 // Verification (VerifyTeraBackRefRemSet)
 //------------------------------------------------------------------------
 
@@ -675,6 +956,7 @@ class G1TeraBackRefVerifyClosure : public BasicOopIterateClosure {
   G1CollectedHeap* const _g1h;
   size_t _slots;      // H2 slots that point into an old region
   size_t _errors;
+  oop _holder;        // the H2 object being checked
 
   template <class T> void do_oop_work(T* p) {
     const oop obj = RawAccess<>::oop_load(p);
@@ -682,6 +964,19 @@ class G1TeraBackRefVerifyClosure : public BasicOopIterateClosure {
       return;
     }
     HeapRegion* const hr = _g1h->heap_region_containing(obj);
+    // A slot into a freed region was not updated when its object moved
+    if (hr->is_free()) {
+      if (_errors < 10) {
+        const int cv = *_g1h->th_card_table()->byte_for(p);
+        thlog_or_tty->print_cr("[SHRS][VERIFY] ERROR: H2 slot " PTR_FORMAT " (card %u, state %d, %s by this pause's set scan) -> "
+                               PTR_FORMAT " in free region %u: stale reference",
+                               p2i(p), G1TeraBackRefs::card_index(p), cv,
+                               G1TeraBackRefScan::was_listed(G1TeraBackRefs::card_index(p)) ? "listed" : "not listed",
+                               p2i(obj), hr->hrm_index());
+      }
+      _errors++;
+      return;
+    }
     if (!hr->is_old()) {
       return;
     }
@@ -690,10 +985,22 @@ class G1TeraBackRefVerifyClosure : public BasicOopIterateClosure {
     G1TeraBackRefCardSet* const set = G1TeraBackRefs::set_or_null(hr->hrm_index());
     if (set == NULL || !set->contains(card)) {
       if (_errors < 10) {
-        thlog_or_tty->print_cr("[SHRS][VERIFY] ERROR: H2 slot " PTR_FORMAT " (card %u) -> "
+        const int cv = *_g1h->th_card_table()->byte_for(p);
+        thlog_or_tty->print_cr("[SHRS][VERIFY] ERROR: H2 slot " PTR_FORMAT " (card %u, %s) -> "
                                PTR_FORMAT " in old region %u is not in its set (%s)",
-                               p2i(p), card, p2i(obj), hr->hrm_index(),
+                               p2i(p), card,
+                               PSCardTable::card_is_clean(cv) ? "clean" : PSCardTable::card_is_dirty(cv) ? "dirty" :
+                               PSCardTable::card_is_newgen(cv) ? "young" : PSCardTable::card_is_oldgen(cv) ? "old" : "other",
+                               p2i(obj), hr->hrm_index(),
                                set == NULL ? "no set" : "card missing");
+        if (_errors < 3) {
+          const int hv = *_g1h->th_card_table()->byte_for(cast_from_oop<HeapWord*>(_holder));
+          thlog_or_tty->print_cr("[SHRS][VERIFY]   in H2 object " PTR_FORMAT " (%s, " SIZE_FORMAT " words, header card %u state %d)"
+                                 ", target mark " PTR_FORMAT ", target region top " PTR_FORMAT,
+                                 p2i(_holder), _holder->klass()->external_name(), (size_t) _holder->size(),
+                                 G1TeraBackRefs::card_index(cast_from_oop<HeapWord*>(_holder)), hv,
+                                 obj->mark().value(), p2i(hr->top()));
+        }
       }
       _errors++;
     }
@@ -701,7 +1008,9 @@ class G1TeraBackRefVerifyClosure : public BasicOopIterateClosure {
 
 public:
   G1TeraBackRefVerifyClosure() :
-    _g1h(G1CollectedHeap::heap()), _slots(0), _errors(0) { }
+    _g1h(G1CollectedHeap::heap()), _slots(0), _errors(0), _holder(NULL) { }
+
+  void set_holder(oop o) { _holder = o; }
 
   virtual void do_oop(oop* p)       { do_oop_work(p); }
   virtual void do_oop(narrowOop* p) { do_oop_work(p); }
@@ -728,6 +1037,7 @@ void G1TeraBackRefs::verify() {
     HeapWord* addr = region;
     while (true) {
       const oop obj = cast_to_oop(addr);
+      cl.set_holder(obj);
       obj->oop_iterate(&cl);
       objects++;
       if (!th->check_if_valid_object(addr + obj->size())) {

@@ -1049,6 +1049,11 @@ const intx ObjectAlignmentInBytes = 8;
           "slot that points into an old region is in the region's "         \
           "back-reference set (slow)")                                      \
                                                                             \
+  product(bool, TeraBackRefRemSetScan, false,                               \
+          "Mixed GCs scan only the old H2 cards in the back-reference sets "\
+          "of the old regions they collect, instead of every old H2 card. " \
+          "Needs TeraBackRefRemSet")                                        \
+                                                                            \
   product(uintx, TeraHeapSize, 0,                                           \
           "(depricated?)Initial TeraHeap total size(in bytes)")             \
                                                                             \

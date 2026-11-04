@@ -10,6 +10,7 @@
 #include "utilities/growableArray.hpp"
 
 class G1CollectionSet;
+class H2ToH1Closure;
 class WorkGang;
 
 #ifdef TERA_CARDS
@@ -142,6 +143,10 @@ private:
     size_t cards_dirty;
     size_t cards_young;
     size_t cards_old;
+    // Mixed GC set scan: listed cards scanned, and skipped because they
+    // were no longer old when the worker reached them
+    size_t set_cards_scanned;
+    size_t set_cards_skipped;
   };
   static PaddedEnd<WorkerStats>* _stats;
   enum PauseKind { YoungPause, MixedPause, ConcurrentStartPause };
@@ -167,6 +172,7 @@ private:
 
   friend class G1TeraBackRefSortTask;
   friend class G1TeraBackRefMergeTask;
+  friend class G1TeraBackRefScan;
 
 public:
   // Allocate the region index and the buffers. Called once, at heap
@@ -243,6 +249,61 @@ public:
   static uint num_buffers()      { return _num_buffers; }
   static Buffer* buffer(uint i)  { return _buffers[i]; }
   static uint num_regions()      { return _num_regions; }
+};
+
+// Mixed GCs scan only the old H2 cards in the back-reference sets of the
+// old regions they collect (TeraBackRefRemSetScan), instead of every old
+// card of H2. The H2 card walk then skips old cards, as in young GCs.
+//
+// After the collection set is chosen, the VM thread lists the cards of
+// its old regions' sets that are old now: sorted and unique, so a card in
+// several sets is scanned once, with no claim bitmap and no atomic per
+// card. GC workers claim slices of the list, in a task of its own after
+// the card walk: the two must not clean the same cards at the same time
+// (see ScanH2BackRefSetsTask in g1CollectedHeap.cpp). Before each optional
+// increment, the cards of the new regions' sets are listed, minus the
+// cards already scanned in the pause. A pause falls back to the full
+// old-card walk when the sets are not valid, or when a region of the
+// collection set (or an optional one) has a set of the form All.
+class G1TeraBackRefScan : AllStatic {
+  typedef GrowableArrayCHeap<uint32_t, mtGC> CardList;
+
+  static bool          _active;    // this pause scans the sets
+  static CardList*     _todo;      // cards of the current phase, sorted
+  static CardList*     _done;      // cards scanned in earlier phases, sorted
+  static volatile int  _next;      // claim index into _todo
+  static HeapWord*     _h2_top;    // H2 top at the start of the pause
+  static uint          _cset_listed; // collection set entries already listed
+
+  // Statistics (TeraHeapStatistics)
+  static const char*   _mode;
+  static size_t        _initial_cards;
+  static size_t        _optional_cards;
+  static double        _list_ms;
+
+  static const int cards_per_claim = 256;
+
+  // List the old cards of the sets of the collection set's old regions
+  // from entry _cset_listed on, minus the cards in _done
+  static void list_cards(G1CollectionSet* cset);
+
+public:
+  // After the collection set is chosen, in every young and mixed pause
+  static void begin_pause(G1CollectionSet* cset, bool mixed);
+  static bool is_active() { return _active; }
+
+  // Before an optional increment: list the cards of its regions. Returns
+  // true if there is something to scan.
+  static bool prepare_increment(G1CollectionSet* cset);
+
+  // True if this pause listed the card (verification)
+  static bool was_listed(uint32_t card);
+
+  // A GC worker scans its share of the listed cards
+  static void scan(H2ToH1Closure* cl, uint worker_id);
+
+  // At the end of the pause
+  static void end_pause();
 };
 
 #endif // TERA_CARDS

@@ -102,6 +102,7 @@
 #include "oops/compressedOops.inline.hpp"
 #include "oops/oop.inline.hpp"
 #include "runtime/atomic.hpp"
+#include "runtime/globals_extension.hpp"
 #include "runtime/handles.inline.hpp"
 #include "runtime/init.hpp"
 #include "runtime/java.hpp"
@@ -145,7 +146,36 @@ public:
     TERA_REMOVE( ResourceMark rm; )//so you can print c_strings
 
     H2ToH1Closure cl(_g1h, pss, worker_id);
-    _g1h->th_card_table()->h2_scavenge_contents_parallel(&cl, worker_id, _num_workers, _g1h->collector_state()->th_should_scan_old_cards());
+
+    // A mixed GC that scans the back-reference sets walks only the dirty
+    // and young cards; ScanH2BackRefSetsTask then scans the listed old cards
+    _g1h->th_card_table()->h2_scavenge_contents_parallel(&cl, worker_id, _num_workers,
+                                                         _g1h->collector_state()->th_should_scan_old_cards() &&
+                                                         !G1TeraBackRefScan::is_active());
+  }
+};
+
+// The old cards of the back-reference sets of the regions a mixed GC
+// collects: after the card walk (ScanH2CardTable), and before each
+// optional increment. It never runs at the same time as the walk: a walk
+// worker cleans the cards of its runs and skips the objects it scanned in
+// its previous run, so if another worker scanned and re-tagged one of
+// those cards in between, its tags would be lost and the card left clean
+// with back references on it.
+class ScanH2BackRefSetsTask : public AbstractGangTask {
+  G1CollectedHeap* _g1h;
+  G1ParScanThreadStateSet* _per_thread_states;
+
+public:
+  ScanH2BackRefSetsTask(G1ParScanThreadStateSet* per_thread_states) :
+    AbstractGangTask("Scan H2 Back-Reference Sets"),
+    _g1h(G1CollectedHeap::heap()),
+    _per_thread_states(per_thread_states) { }
+
+  void work(uint worker_id) {
+    G1ParScanThreadState* pss = _per_thread_states->state_for_worker(worker_id);
+    H2ToH1Closure cl(_g1h, pss, worker_id);
+    G1TeraBackRefScan::scan(&cl, worker_id);
   }
 };
 #endif
@@ -1811,6 +1841,10 @@ jint G1CollectedHeap::initialize() {
   if (EnableTeraHeap && TeraBackRefRemSet) {
     G1TeraBackRefs::initialize(max_reserved_regions(), ParallelGCThreads);
   }
+  if (TeraBackRefRemSetScan && !(EnableTeraHeap && TeraBackRefRemSet)) {
+    warning("TeraBackRefRemSetScan needs -XX:+EnableTeraHeap and -XX:+TeraBackRefRemSet; turned off");
+    FLAG_SET_DEFAULT(TeraBackRefRemSetScan, false);
+  }
 #endif
 
   size_t max_cards_per_region = ((size_t)1 << (sizeof(CardIdx_t)*BitsPerByte-1)) - 1;
@@ -3271,6 +3305,11 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
         
 
 #ifdef TERA_CARDS
+        // H2 back-reference sets: does this mixed GC scan them, and which cards
+        if (G1TeraBackRefs::is_enabled()) {
+          G1TeraBackRefScan::begin_pause(collection_set(), collector_state()->in_mixed_phase());
+        }
+
         // H2 back-reference set statistics: the old regions this mixed GC
         // collects, and the cards in their sets
         if (TeraHeapStatistics && G1TeraBackRefs::is_recording() && collector_state()->in_mixed_phase()) {
@@ -3282,6 +3321,11 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
                                   workers()->active_workers());
 
           Tickspan task_time = run_task_timed(&scan_h2);
+
+          if (G1TeraBackRefScan::is_active()) {
+            ScanH2BackRefSetsTask scan_sets(&per_thread_states);
+            task_time += run_task_timed(&scan_sets);
+          }
 
           if (TeraHeapStatistics)
             Universe::teraHeap()->get_tera_stats()->record_h2_scan_time( (task_time.seconds() * 1000.0) );
@@ -3331,6 +3375,9 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
             if (VerifyTeraBackRefRemSet) {
               G1TeraBackRefs::verify();
             }
+          }
+          if (G1TeraBackRefs::is_enabled()) {
+            G1TeraBackRefScan::end_pause();
           }
 #endif
 
@@ -4101,6 +4148,14 @@ void G1CollectedHeap::evacuate_optional_collection_set(G1ParScanThreadStateSet* 
                                 _collection_set.optional_region_length(), time_left_ms);
       break;
     }
+
+#ifdef TERA_CARDS
+    // The old H2 cards of the new regions' back-reference sets
+    if (G1TeraBackRefScan::is_active() && G1TeraBackRefScan::prepare_increment(&_collection_set)) {
+      ScanH2BackRefSetsTask task(per_thread_states);
+      workers()->run_task(&task);
+    }
+#endif
 
     {
       Ticks start = Ticks::now();

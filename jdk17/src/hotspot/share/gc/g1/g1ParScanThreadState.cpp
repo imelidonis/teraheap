@@ -30,6 +30,7 @@
 #include "gc/g1/g1ParScanThreadState.inline.hpp"
 #include "gc/g1/g1RootClosures.hpp"
 #include "gc/g1/g1StringDedup.hpp"
+#include "gc/g1/g1TeraBackRefRemSet.hpp"
 #include "gc/g1/g1Trace.hpp"
 #include "gc/shared/partialArrayTaskStepper.inline.hpp"
 #include "gc/shared/stringdedup/stringDedup.hpp"
@@ -806,6 +807,17 @@ void G1ParScanThreadState::th_ref_update(T*p, oop obj, G1HeapRegionAttr region_a
   //    it was above TAMPs and thus it was not found during the CM. therefore it doesnt have its tera flag enabled
   //  or in cset but we are in young gc      
   _g1h->th_card_table()->inline_write_ref_field_gc((void*) p, obj, !(_g1h->is_in_young(obj) || _g1h->heap_region_containing(obj)->is_humongous()));
+
+  // obj moved in this pause: record the slot in the back-reference set of
+  // obj's region if it is old, or if obj stayed in a young region of the
+  // collection set (evacuation failed): that region becomes old at the end
+  // of the pause, and the young card is not recorded again
+  if (G1TeraBackRefs::is_recording()) {
+    HeapRegion* const hr = _g1h->heap_region_containing(obj);
+    if (hr->is_old() || hr->in_collection_set()) {
+      G1TeraBackRefs::record(_worker_id, hr->hrm_index(), G1TeraBackRefs::card_index(p));
+    }
+  }
 }
 #endif
 

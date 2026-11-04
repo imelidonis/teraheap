@@ -36,7 +36,11 @@ H2ToH1Closure::H2ToH1Closure(G1CollectedHeap* g1h, G1ParScanThreadState* pss, ui
   _cm(_g1h->concurrent_mark()),
   should_mark(_g1h->collector_state()->in_concurrent_start_gc()),
   _worker_id(worker_id ),
-  in_full_gc(_g1h->collector_state()->in_full_gc())
+  in_full_gc(_g1h->collector_state()->in_full_gc()),
+  _run_states(NULL),
+  _run_first_card(0),
+  _run_len(0),
+  _obj_header_dirty(false)
 { 
   // TODO: check if necessary
   set_ref_discoverer_internal(g1h->ref_processor_stw());

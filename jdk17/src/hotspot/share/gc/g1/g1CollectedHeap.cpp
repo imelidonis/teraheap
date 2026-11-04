@@ -3246,6 +3246,13 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
             // Reset the used field of all regions
             Universe::teraHeap()->h2_reset_used_field();
           }
+
+#ifdef TERA_CARDS
+          // H2 back-reference sets: rebuilt in the concurrent-start pause
+          if (G1TeraBackRefs::is_enabled()) {
+            G1TeraBackRefs::begin_pause(collector_state()->in_concurrent_start_gc());
+          }
+#endif
         }
 #endif       
 
@@ -3307,6 +3314,15 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
           // Universe::teraHeap()->h2_complete_transfers();
 
           Universe::teraHeap()->update_allocator_state(); 
+
+#ifdef TERA_CARDS
+          // H2 back-reference sets: add what this pause recorded. After the
+          // collection set is freed (regions that failed evacuation are old
+          // now) and the H2 top is up to date
+          if (G1TeraBackRefs::is_recording()) {
+            G1TeraBackRefs::merge_buffers(workers());
+          }
+#endif
 
           // TeraH2Shadow: hand the filled chunks to the writer thread
           Universe::teraHeap()->h2_shadow_pause_end();
@@ -4153,6 +4169,13 @@ void G1CollectedHeap::free_region(HeapRegion* hr, FreeRegionList* free_list) {
   if (!hr->is_young()) {
     _hot_card_cache->reset_card_counts(hr);
   }
+
+#ifdef TERA_CARDS
+  // The H2 back-reference set of a freed region is empty
+  if (G1TeraBackRefs::is_enabled()) {
+    G1TeraBackRefs::clear_region(hr->hrm_index());
+  }
+#endif
 
   // Reset region metadata to allow reuse.
   hr->hr_clear(true /* clear_space */);

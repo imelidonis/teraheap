@@ -352,6 +352,7 @@ void PSCardTable::scavenge_contents_parallel(ObjectStartArray* start_array,
 
 #ifdef TERA_CARDS
 #include "gc/g1/g1OopClosures.inline.hpp"
+#include "gc/g1/g1TeraBackRefRemSet.hpp"
 void PSCardTable::h2_scavenge_contents_parallel(
                             H2ToH1Closure* cl,
 													  uint stripe_number, //_worker_id
@@ -599,6 +600,12 @@ oop* PSCardTable::h2_scan_card_range(H2ToH1Closure* cl,
   // The part of H2 this run covers. Object arrays are clipped to it.
   const MemRegion mr(run_start, (HeapWord*) to);
 
+  // H2 back-reference sets: keep the card values before cleaning them,
+  // to tell the slots that are new since the last pause
+  if (G1TeraBackRefs::is_enabled()) {
+    cl->begin_run(first, (size_t) (last - first), run_start);
+  }
+
   // Clean the cards of the run. They become old/young again if 'cl'
   // finds a backward reference on them, or stay clean.
   for (CardValue* c = first; c < last; c++) {
@@ -613,6 +620,10 @@ oop* PSCardTable::h2_scan_card_range(H2ToH1Closure* cl,
 
     assert(!Universe::teraHeap()->is_metadata(m), "its metadata");
     assert(oopDesc::is_oop_or_null(m), "check for header");
+
+    if (G1TeraBackRefs::is_enabled()) {
+      cl->begin_object(p, m->is_objArray());
+    }
 
     if (m->is_objArray()) {
       // Only the elements on the cards of this run

@@ -8,6 +8,8 @@
 #include "utilities/globalDefinitions.hpp"
 #include "utilities/growableArray.hpp"
 
+class WorkGang;
+
 #ifdef TERA_CARDS
 
 // H2 back-reference sets: for each G1 old region, the H2 cards that may
@@ -84,7 +86,22 @@ public:
 // The sets of all G1 regions, and the buffers the GC workers fill during
 // a pause. A worker appends (region, card) entries to its own buffer, so
 // recording needs no lock or atomic; the buffers are added to the sets at
-// the end of the pause.
+// the end of the pause (merge_buffers()).
+//
+// The sets are valid (hold every H2 slot that points into an old region)
+// from a concurrent-start pause until a Full GC. While they are not valid,
+// nothing is recorded. What a pause records:
+//  - concurrent-start pause: the sets are emptied, then every slot the H2
+//    card scan finds (this pause scans every non-clean card)
+//  - other pauses: a slot the card scan finds only if its card was dirty
+//    before the scan, or, for an object that is not an array, if the card
+//    of its header was. The interpreter, C1 and C2 mark the card of the
+//    field itself; the header card is also checked in case a barrier marks
+//    it instead. Slots on young and old cards were recorded when they
+//    appeared
+//  - every pause: the fields of objects just moved to H2, and the H2 slots
+//    whose object moved in this pause (to an old region, or stayed in a
+//    young region that failed evacuation and becomes old)
 class G1TeraBackRefs : AllStatic {
 public:
   // Entries: region << 32 | card
@@ -98,6 +115,21 @@ private:
   static Buffer**               _buffers;   // one per GC worker
   static char*                  _h2_start;
   static size_t                 _used_chunks;
+  static bool                   _valid;
+  static bool                   _rebuild;   // this pause records every slot
+
+  // Per worker: a copy of the cards of the run being scanned, as they
+  // were before the scan (see H2ToH1Closure::begin_run())
+  static uint8_t**              _run_states;
+  static size_t*                _run_caps;
+
+  static void sort_buffer(uint b);
+  // Add the entries of regions [r0, r1) to their sets. pos[b] is where
+  // buffer b's entries of r0 start; it is advanced past r1.
+  static void merge_regions(uint r0, uint r1, int* pos, GrowableArrayCHeap<uint32_t, mtGC>* cards);
+
+  friend class G1TeraBackRefSortTask;
+  friend class G1TeraBackRefMergeTask;
 
 public:
   // Allocate the region index and the buffers. Called once, at heap
@@ -105,6 +137,24 @@ public:
   static void initialize(uint max_regions, uint max_workers);
 
   static bool is_enabled() { return _enabled; }
+
+  // Record in this pause (enabled and the sets are valid)
+  static bool is_recording() { return _valid; }
+  // This pause records every slot the card scan finds
+  static bool is_rebuilding() { return _rebuild; }
+
+  // At the start of each young and mixed pause
+  static void begin_pause(bool concurrent_start);
+  // At the end of each young and mixed pause, after the collection set is
+  // freed and the H2 allocator state is updated: add the buffers to the
+  // sets and empty them
+  static void merge_buffers(WorkGang* workers);
+  // Full GC: empty the sets; they are not valid until the next
+  // concurrent-start pause
+  static void invalidate();
+
+  // Worker scratch of at least len bytes for a run's card values
+  static uint8_t* run_states(uint worker_id, size_t len);
 
   // Card index of an H2 address
   static uint32_t card_index(const void* h2_addr) {

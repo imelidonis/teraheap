@@ -32,8 +32,10 @@
 #include "gc/g1/g1ConcurrentMark.inline.hpp"
 #include "gc/g1/g1ParScanThreadState.inline.hpp"
 #include "gc/g1/g1RemSet.hpp"
+#include "gc/g1/g1TeraBackRefRemSet.hpp"
 #include "gc/g1/heapRegion.inline.hpp"
 #include "gc/g1/heapRegionRemSet.hpp"
+#include "gc/shared/cardTable.hpp"
 #include "gc/teraHeap/teraHeap.inline.hpp"
 #include "memory/iterator.inline.hpp"
 #include "oops/access.inline.hpp"
@@ -187,6 +189,14 @@ inline void ScanH2ObjClosure::do_oop_work(T* p) {
 #ifdef TERA_CARDS
     // h2 -> (h1 out of cset) : Update h2 card table flag
    handle_non_cset_obj_common_tera(region_attr, p, obj);      
+
+    // The object was just moved to H2: its fields are new back references
+    if (G1TeraBackRefs::is_recording()) {
+      HeapRegion* const hr = _g1h->heap_region_containing(obj);
+      if (hr->is_old()) {
+        G1TeraBackRefs::record(_par_scan_state->worker_id(), hr->hrm_index(), G1TeraBackRefs::card_index(p));
+      }
+    }
 #endif
   }
 }
@@ -392,6 +402,16 @@ inline void H2ToH1Closure::do_oop_work(T* p) {
     if (TeraHeapStatistics)
       Universe::teraHeap()->get_tera_stats()->add_back_ref(_worker_id, _g1h->is_in_young(obj));
     handle_non_cset_obj_common_tera(region_attr, p, obj);
+
+    // Record the slot in the back-reference set of obj's old region: all
+    // slots in the concurrent-start pause, else only the new ones
+    if (G1TeraBackRefs::is_recording() &&
+        (G1TeraBackRefs::is_rebuilding() || slot_is_new((void*) p))) {
+      HeapRegion* const hr = _g1h->heap_region_containing(obj);
+      if (hr->is_old()) {
+        G1TeraBackRefs::record(_worker_id, hr->hrm_index(), G1TeraBackRefs::card_index(p));
+      }
+    }
 	
     if (should_mark) {
       enable_tera_flag( (void*) p, obj);
@@ -406,6 +426,52 @@ void H2ToH1Closure::mark_object(oop obj) {
   // assert(obj->is_marked_move_h2(), "The back ref should have already enable the tera flag of the H1 obj");
   // mark it as live
   _cm->mark_in_next_bitmap(_worker_id, obj);
+}
+
+void H2ToH1Closure::begin_run(const uint8_t* first, size_t len, const void* run_start) {
+  _run_states = NULL;
+  _obj_header_dirty = false;
+  if (!G1TeraBackRefs::is_recording() || G1TeraBackRefs::is_rebuilding()) {
+    return;
+  }
+  // Keep a copy only if the run has a dirty card: slots on young and old
+  // cards are not new
+  if (memchr(first, CardTable::dirty_card_val(), len) == NULL) {
+    return;
+  }
+  uint8_t* const states = G1TeraBackRefs::run_states(_worker_id, len);
+  memcpy(states, first, len);
+  _run_states = states;
+  _run_first_card = G1TeraBackRefs::card_index(run_start);
+  _run_len = len;
+}
+
+void H2ToH1Closure::begin_object(const void* obj, bool is_obj_array) {
+  if (_run_states == NULL) {
+    return;
+  }
+  // Array stores mark the card of the element itself
+  if (is_obj_array) {
+    _obj_header_dirty = false;
+    return;
+  }
+  // An object that starts before the run had its header card scanned
+  // (and the object with it) in an earlier run, or that card was clean
+  const size_t idx = (size_t) G1TeraBackRefs::card_index(obj) - _run_first_card;
+  _obj_header_dirty = idx < _run_len && _run_states[idx] == CardTable::dirty_card_val();
+}
+
+bool H2ToH1Closure::slot_is_new(void* p) const {
+  if (_run_states == NULL) {
+    return false;
+  }
+  if (_obj_header_dirty) {
+    return true;
+  }
+  // Slots of an object outside the run are on cards that are clean or
+  // were scanned earlier: not new
+  const size_t idx = (size_t) G1TeraBackRefs::card_index(p) - _run_first_card;
+  return idx < _run_len && _run_states[idx] == CardTable::dirty_card_val();
 }
 
 void H2ToH1Closure::enable_tera_flag(void *p, oop obj){

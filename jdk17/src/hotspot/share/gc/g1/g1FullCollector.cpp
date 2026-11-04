@@ -37,6 +37,7 @@
 #include "gc/g1/g1OopClosures.hpp"
 #include "gc/g1/g1Policy.hpp"
 #include "gc/g1/g1RegionMarkStatsCache.inline.hpp"
+#include "gc/g1/g1TeraBackRefRemSet.hpp"
 #include "gc/shared/gcTraceTime.inline.hpp"
 #include "gc/shared/preservedMarks.hpp"
 #include "gc/shared/referenceProcessor.hpp"
@@ -230,6 +231,14 @@ void G1FullCollector::prepare_collection() {
     assert(Universe::teraHeap()->humongous_to_verify_empty(),
            "Humongous verify stacks must be empty: checked at the end of the previous Full GC");
   }
+
+#ifdef TERA_CARDS
+  // Full GC moves the old objects: the H2 back-reference sets are empty
+  // and not valid until the next concurrent-start pause
+  if (G1TeraBackRefs::is_enabled()) {
+    G1TeraBackRefs::invalidate();
+  }
+#endif
 
   if (EnableTeraHeap && TeraHeapStatistics) {
     Universe::teraHeap()->get_tera_stats()->set_is_in_full_gc(G1CollectedHeap::heap()->collector_state()->in_full_gc());

@@ -3,9 +3,14 @@
 
 #ifdef TERA_CARDS
 
+#include "gc/g1/g1CollectedHeap.inline.hpp"
+#include "gc/g1/heapRegion.inline.hpp"
+#include "gc/shared/workgroup.hpp"
 #include "gc/teraHeap/teraHeap.hpp"
 #include "memory/allocation.inline.hpp"
 #include "memory/universe.hpp"
+#include "runtime/atomic.hpp"
+#include "utilities/quickSort.hpp"
 
 bool                     G1TeraBackRefs::_enabled     = false;
 uint                     G1TeraBackRefs::_num_regions = 0;
@@ -14,6 +19,15 @@ uint                     G1TeraBackRefs::_num_buffers = 0;
 G1TeraBackRefs::Buffer** G1TeraBackRefs::_buffers     = NULL;
 char*                    G1TeraBackRefs::_h2_start    = NULL;
 size_t                   G1TeraBackRefs::_used_chunks = 0;
+bool                     G1TeraBackRefs::_valid       = false;
+bool                     G1TeraBackRefs::_rebuild     = false;
+uint8_t**                G1TeraBackRefs::_run_states  = NULL;
+size_t*                  G1TeraBackRefs::_run_caps    = NULL;
+
+// A buffer keeps its memory between pauses, up to this many entries (8MB)
+static const int max_kept_buffer_length = 1 << 20;
+// Below this many entries the merge runs in the VM thread
+static const size_t parallel_merge_min_entries = 8192;
 
 //------------------------------------------------------------------------
 // G1TeraBackRefCardSet
@@ -193,14 +207,20 @@ void G1TeraBackRefs::initialize(uint max_regions, uint max_workers) {
     _sets[i] = NULL;
   }
 
-  // The buffers allocate memory on their first append
+  // The buffers and the run scratch allocate memory on first use
   _num_buffers = max_workers;
   _buffers = NEW_C_HEAP_ARRAY(Buffer*, max_workers, mtGC);
+  _run_states = NEW_C_HEAP_ARRAY(uint8_t*, max_workers, mtGC);
+  _run_caps = NEW_C_HEAP_ARRAY(size_t, max_workers, mtGC);
   for (uint i = 0; i < max_workers; i++) {
     _buffers[i] = new Buffer(0);
+    _run_states[i] = NULL;
+    _run_caps[i] = 0;
   }
 
   _used_chunks = 0;
+  _valid = false;
+  _rebuild = false;
   _enabled = true;
 }
 
@@ -230,6 +250,208 @@ void G1TeraBackRefs::clear_all() {
   for (uint i = 0; i < _num_regions; i++) {
     clear_region(i);
   }
+}
+
+uint8_t* G1TeraBackRefs::run_states(uint worker_id, size_t len) {
+  assert(worker_id < _num_buffers, "worker id out of range: %u", worker_id);
+  if (len > _run_caps[worker_id]) {
+    const size_t cap = MAX2(len, _run_caps[worker_id] * 2);
+    _run_states[worker_id] = REALLOC_C_HEAP_ARRAY(uint8_t, _run_states[worker_id], cap, mtGC);
+    _run_caps[worker_id] = cap;
+  }
+  return _run_states[worker_id];
+}
+
+void G1TeraBackRefs::begin_pause(bool concurrent_start) {
+  assert(_enabled, "only with TeraBackRefRemSet");
+  if (concurrent_start) {
+    // Rebuild: this pause scans every non-clean H2 card
+    clear_all();
+    _valid = true;
+    _rebuild = true;
+  } else {
+    _rebuild = false;
+  }
+}
+
+void G1TeraBackRefs::invalidate() {
+  assert(_enabled, "only with TeraBackRefRemSet");
+  clear_all();
+  for (uint b = 0; b < _num_buffers; b++) {
+    _buffers[b]->clear_and_deallocate();
+  }
+  _valid = false;
+  _rebuild = false;
+}
+
+//------------------------------------------------------------------------
+// Merge of the buffers into the sets, at the end of a pause
+//------------------------------------------------------------------------
+
+static int compare_entries(uint64_t a, uint64_t b) {
+  return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+static int compare_cards(uint32_t a, uint32_t b) {
+  return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+void G1TeraBackRefs::sort_buffer(uint b) {
+  Buffer* const buf = _buffers[b];
+  if (buf->length() > 1) {
+    QuickSort::sort(buf->adr_at(0), (size_t) buf->length(), compare_entries, false);
+  }
+}
+
+// First position in sorted buffer 'buf' whose region is >= r
+static int lower_bound(G1TeraBackRefs::Buffer* buf, uint r) {
+  const uint64_t key = (uint64_t) r << 32;
+  int lo = 0, hi = buf->length();
+  while (lo < hi) {
+    const int mid = lo + (hi - lo) / 2;
+    if (buf->at(mid) < key) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+void G1TeraBackRefs::merge_regions(uint r0, uint r1, int* pos, GrowableArrayCHeap<uint32_t, mtGC>* cards) {
+  G1CollectedHeap* const g1h = G1CollectedHeap::heap();
+
+  while (true) {
+    // The next region with entries, in any buffer
+    uint r = r1;
+    for (uint b = 0; b < _num_buffers; b++) {
+      if (pos[b] < _buffers[b]->length()) {
+        r = MIN2(r, (uint) (_buffers[b]->at(pos[b]) >> 32));
+      }
+    }
+    if (r >= r1) {
+      return;
+    }
+
+    // Its cards, from every buffer
+    cards->trunc_to(0);
+    uint contributors = 0;
+    for (uint b = 0; b < _num_buffers; b++) {
+      Buffer* const buf = _buffers[b];
+      const int start = pos[b];
+      while (pos[b] < buf->length() && (uint) (buf->at(pos[b]) >> 32) == r) {
+        cards->append((uint32_t) buf->at(pos[b]));
+        pos[b]++;
+      }
+      if (pos[b] > start) {
+        contributors++;
+      }
+    }
+
+    // Drop the entries of a region that is no longer old: the sets are
+    // only for old regions
+    if (!g1h->region_at(r)->is_old()) {
+      continue;
+    }
+
+    // Sorted (one buffer is sorted already) and unique
+    uint32_t* const a = cards->adr_at(0);
+    const size_t n = (size_t) cards->length();
+    if (contributors > 1) {
+      QuickSort::sort(a, n, compare_cards, false);
+    }
+    size_t k = 1;
+    for (size_t i = 1; i < n; i++) {
+      if (a[i] != a[k - 1]) {
+        a[k++] = a[i];
+      }
+    }
+    set_for(r)->add(a, (uint) k);
+  }
+}
+
+class G1TeraBackRefSortTask : public AbstractGangTask {
+  const uint _n_workers;
+public:
+  G1TeraBackRefSortTask(uint n_workers) :
+    AbstractGangTask("H2 Back-Reference Sort"), _n_workers(n_workers) { }
+
+  void work(uint worker_id) {
+    for (uint b = worker_id; b < G1TeraBackRefs::_num_buffers; b += _n_workers) {
+      G1TeraBackRefs::sort_buffer(b);
+    }
+  }
+};
+
+// Workers claim 64 regions at a time, so each set has one writer
+class G1TeraBackRefMergeTask : public AbstractGangTask {
+  static const uint regions_per_claim = 64;
+  volatile uint _next_region;
+public:
+  G1TeraBackRefMergeTask() :
+    AbstractGangTask("H2 Back-Reference Merge"), _next_region(0) { }
+
+  void work(uint worker_id) {
+    const uint nb = G1TeraBackRefs::_num_buffers;
+    int* const pos = NEW_C_HEAP_ARRAY(int, nb, mtGC);
+    GrowableArrayCHeap<uint32_t, mtGC> cards(0);
+
+    while (true) {
+      const uint r0 = Atomic::fetch_and_add(&_next_region, regions_per_claim);
+      if (r0 >= G1TeraBackRefs::_num_regions) {
+        break;
+      }
+      const uint r1 = MIN2(r0 + regions_per_claim, G1TeraBackRefs::_num_regions);
+      for (uint b = 0; b < nb; b++) {
+        pos[b] = lower_bound(G1TeraBackRefs::_buffers[b], r0);
+      }
+      G1TeraBackRefs::merge_regions(r0, r1, pos, &cards);
+    }
+
+    FREE_C_HEAP_ARRAY(int, pos);
+  }
+};
+
+void G1TeraBackRefs::merge_buffers(WorkGang* workers) {
+  assert(_valid, "only while the sets are valid");
+
+  size_t total = 0;
+  for (uint b = 0; b < _num_buffers; b++) {
+    total += (size_t) _buffers[b]->length();
+  }
+
+  if (total > 0) {
+    update_used_h2();
+
+    if (total < parallel_merge_min_entries) {
+      for (uint b = 0; b < _num_buffers; b++) {
+        sort_buffer(b);
+      }
+      int* const pos = NEW_C_HEAP_ARRAY(int, _num_buffers, mtGC);
+      for (uint b = 0; b < _num_buffers; b++) {
+        pos[b] = 0;
+      }
+      GrowableArrayCHeap<uint32_t, mtGC> cards(0);
+      merge_regions(0, _num_regions, pos, &cards);
+      FREE_C_HEAP_ARRAY(int, pos);
+    } else {
+      const uint n_workers = workers->active_workers();
+      G1TeraBackRefSortTask sort_task(n_workers);
+      workers->run_task(&sort_task, n_workers);
+      G1TeraBackRefMergeTask merge_task;
+      workers->run_task(&merge_task, n_workers);
+    }
+
+    for (uint b = 0; b < _num_buffers; b++) {
+      if (_buffers[b]->max_length() > max_kept_buffer_length) {
+        _buffers[b]->clear_and_deallocate();
+      } else {
+        _buffers[b]->trunc_to(0);
+      }
+    }
+  }
+
+  _rebuild = false;
 }
 
 #endif // TERA_CARDS

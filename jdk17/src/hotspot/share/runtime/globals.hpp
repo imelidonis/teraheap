@@ -1029,6 +1029,21 @@ const intx ObjectAlignmentInBytes = 8;
   product(bool, ProtectH2RegionsOnFree, false,                              \
           "Protect H2 regions when they are freed")                         \
                                                                             \
+  product(bool, TeraBackRefRemSet, false,                                   \
+          "Keep, for each G1 old region, the set of H2 cards that may "     \
+          "point into it (H2 back-reference set)")                          \
+                                                                            \
+  product(uintx, TeraBackRefRemSetSparseMax, 4096,                          \
+          "Most H2 cards a back-reference set keeps as a list, before it "  \
+          "keeps one bit per 2MB of H2 instead")                            \
+          range(1, max_juint)                                               \
+                                                                            \
+  product(uintx, TeraBackRefRemSetCoarsePercent, 50,                        \
+          "When the 2MB parts of a back-reference set cover more than "     \
+          "this percent of the used H2, the set stands for all the old H2 " \
+          "cards")                                                          \
+          range(1, 100)                                                     \
+                                                                            \
   product(uintx, TeraHeapSize, 0,                                           \
           "(depricated?)Initial TeraHeap total size(in bytes)")             \
                                                                             \

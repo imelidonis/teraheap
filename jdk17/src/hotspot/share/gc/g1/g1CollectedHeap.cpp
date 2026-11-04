@@ -61,6 +61,7 @@
 #include "gc/g1/g1RootClosures.hpp"
 #include "gc/g1/g1RootProcessor.hpp"
 #include "gc/g1/g1SATBMarkQueueSet.hpp"
+#include "gc/g1/g1TeraBackRefRemSet.hpp"
 #include "gc/g1/g1ThreadLocalData.hpp"
 #include "gc/g1/g1Trace.hpp"
 #include "gc/g1/g1ServiceThread.hpp"
@@ -1804,6 +1805,13 @@ jint G1CollectedHeap::initialize() {
   // Also create a G1 rem set.
   _rem_set = new G1RemSet(this, _card_table, _hot_card_cache);
   _rem_set->initialize(max_reserved_regions());
+
+#ifdef TERA_CARDS
+  // H2 back-reference sets: the region index and the worker buffers
+  if (EnableTeraHeap && TeraBackRefRemSet) {
+    G1TeraBackRefs::initialize(max_reserved_regions(), ParallelGCThreads);
+  }
+#endif
 
   size_t max_cards_per_region = ((size_t)1 << (sizeof(CardIdx_t)*BitsPerByte-1)) - 1;
   guarantee(HeapRegion::CardsPerRegion > 0, "make sure it's initialized");

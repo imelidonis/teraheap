@@ -175,6 +175,7 @@ public:
   void work(uint worker_id) {
     G1ParScanThreadState* pss = _per_thread_states->state_for_worker(worker_id);
     H2ToH1Closure cl(_g1h, pss, worker_id);
+    cl.set_set_scan();
     G1TeraBackRefScan::scan(&cl, worker_id);
   }
 };

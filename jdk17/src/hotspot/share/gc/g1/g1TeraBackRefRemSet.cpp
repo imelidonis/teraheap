@@ -925,14 +925,16 @@ void G1TeraBackRefScan::scan(H2ToH1Closure* cl, uint worker_id) {
 
 void G1TeraBackRefScan::end_pause() {
   if (TeraHeapStatistics && TeraBackRefRemSetScan && strcmp(_mode, "OFF") != 0) {
-    size_t scanned = 0, skipped = 0;
+    size_t scanned = 0, skipped = 0, groups = 0;
     for (uint i = 0; i < G1TeraBackRefs::_num_buffers; i++) {
       scanned += G1TeraBackRefs::_stats[i].set_cards_scanned;
       skipped += G1TeraBackRefs::_stats[i].set_cards_skipped;
+      groups += G1TeraBackRefs::_stats[i].set_groups_skipped;
     }
     thlog_or_tty->print_cr("[SHRS][SCAN] | MODE = %s | LISTED_CARDS = " SIZE_FORMAT " | OPTIONAL_CARDS = " SIZE_FORMAT
-                           " | SCANNED = " SIZE_FORMAT " | SKIPPED = " SIZE_FORMAT " | LIST_MS = %.3f",
-                           _mode, _initial_cards, _optional_cards, scanned, skipped, _list_ms);
+                           " | SCANNED = " SIZE_FORMAT " | SKIPPED = " SIZE_FORMAT " | GROUPS_SKIPPED = " SIZE_FORMAT
+                           " | LIST_MS = %.3f",
+                           _mode, _initial_cards, _optional_cards, scanned, skipped, groups, _list_ms);
   }
   if (_todo != NULL) {
     // Keep the memory of small lists between pauses

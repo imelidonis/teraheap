@@ -40,7 +40,8 @@ H2ToH1Closure::H2ToH1Closure(G1CollectedHeap* g1h, G1ParScanThreadState* pss, ui
   _run_states(NULL),
   _run_first_card(0),
   _run_len(0),
-  _obj_header_dirty(false)
+  _obj_header_dirty(false),
+  _set_scan(false)
 { 
   // TODO: check if necessary
   set_ref_discoverer_internal(g1h->ref_processor_stw());

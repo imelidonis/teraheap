@@ -355,6 +355,9 @@ class H2ToH1Closure : public G1ScanClosureBase {
   bool _obj_header_dirty;     // the header card of the object being scanned was dirty
                               // (a barrier that marks the header card, not
                               // the field's, would make its fields new)
+  // Scans the old cards of the back-reference sets (mixed GC): every
+  // H2 -> H2 reference on them is already in the dependency sets
+  bool _set_scan;
 
   inline void mark_object(oop obj);
   inline void enable_tera_flag(void* p, oop obj);
@@ -369,6 +372,9 @@ class H2ToH1Closure : public G1ScanClosureBase {
   // it scans each object of the run
   inline void begin_run(const uint8_t* first, size_t len, const void* run_start);
   inline void begin_object(const void* obj, bool is_obj_array);
+
+  // The closure scans the back-reference sets (G1TeraBackRefScan::scan())
+  void set_set_scan() { _set_scan = true; }
   
   template <class T> void do_oop_work(T* p);
   virtual void do_oop(narrowOop* p) { do_oop_work(p); }

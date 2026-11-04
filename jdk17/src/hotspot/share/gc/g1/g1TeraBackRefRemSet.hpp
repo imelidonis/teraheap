@@ -147,6 +147,8 @@ private:
     // were no longer old when the worker reached them
     size_t set_cards_scanned;
     size_t set_cards_skipped;
+    // H2 -> H2 references the set scan did not group again
+    size_t set_groups_skipped;
   };
   static PaddedEnd<WorkerStats>* _stats;
   enum PauseKind { YoungPause, MixedPause, ConcurrentStartPause };
@@ -205,6 +207,8 @@ public:
   // state before the scan, and note the collection set of a mixed GC
   static void count_run_cards(uint worker_id, const uint8_t* first, size_t len);
   static void note_collection_set(G1CollectionSet* cset);
+
+  static void count_skipped_group(uint worker_id) { _stats[worker_id].set_groups_skipped++; }
 
   // Worker scratch of at least len bytes for a run's card values
   static uint8_t* run_states(uint worker_id, size_t len);

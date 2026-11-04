@@ -388,6 +388,20 @@ inline void H2ToH1Closure::do_oop_work(T* p) {
 
   // h2->h2
   if (Universe::teraHeap()->is_in_h2(obj)) {
+    if (_set_scan) {
+      // An old card had no store since the pause that scanned it, or since
+      // its object moved to H2, and that pause grouped this reference. A
+      // dependency stays until its region is freed, and a used region
+      // keeps the regions it depends on used. No other worker rewrites a
+      // slot during the set scan: evacuation starts after it.
+      assert(::h2_is_in_the_same_group((char *) p, (char *) cast_from_oop<HeapWord*>(obj)),
+             "H2 reference " PTR_FORMAT " -> " PTR_FORMAT " on a set-scanned card is not grouped",
+             p2i(p), p2i(obj));
+      if (TeraHeapStatistics) {
+        G1TeraBackRefs::count_skipped_group(_worker_id);
+      }
+      return;
+    }
     Universe::teraHeap()->group_regions((HeapWord *)p, cast_from_oop<HeapWord*>(obj));
     return;
   }

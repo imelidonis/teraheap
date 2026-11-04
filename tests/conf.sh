@@ -38,6 +38,7 @@ ONLY_EVAC_TESTS=(
   "Test_H2_DependencyList_Race"
   "Test_H2_HumongousBackRefsStress"
   "Test_H2_BackRefSets"
+  "Test_H2_GroupFreePath"
 )
 
 # These tests exist only in full benchmark suite

@@ -316,18 +316,13 @@ void G1TeraBackRefs::invalidate() {
 // Merge of the buffers into the sets, at the end of a pause
 //------------------------------------------------------------------------
 
-static int compare_entries(uint64_t a, uint64_t b) {
-  return a < b ? -1 : (a > b ? 1 : 0);
-}
-
-static int compare_cards(uint32_t a, uint32_t b) {
-  return a < b ? -1 : (a > b ? 1 : 0);
-}
+// The comparators are lambdas, not functions, so QuickSort inlines them
 
 void G1TeraBackRefs::sort_buffer(uint b) {
   Buffer* const buf = _buffers[b];
   if (buf->length() > 1) {
-    QuickSort::sort(buf->adr_at(0), (size_t) buf->length(), compare_entries, false);
+    QuickSort::sort(buf->adr_at(0), (size_t) buf->length(),
+                    [](uint64_t a, uint64_t b) { return a < b ? -1 : (a > b ? 1 : 0); }, false);
   }
 }
 
@@ -387,7 +382,7 @@ size_t G1TeraBackRefs::merge_regions(uint r0, uint r1, int* pos, GrowableArrayCH
     uint32_t* const a = cards->adr_at(0);
     const size_t n = (size_t) cards->length();
     if (contributors > 1) {
-      QuickSort::sort(a, n, compare_cards, false);
+      QuickSort::sort(a, n, [](uint32_t x, uint32_t y) { return x < y ? -1 : (x > y ? 1 : 0); }, false);
     }
     size_t k = 1;
     for (size_t i = 1; i < n; i++) {
@@ -414,13 +409,19 @@ public:
 };
 
 // Workers claim 64 regions at a time, so each set has one writer
+// Workers claim one region at a time from the regions that have entries.
+// Those are often few and next to each other (the regions the pause
+// promoted into), so claiming ranges of region indices would leave most
+// workers idle.
 class G1TeraBackRefMergeTask : public AbstractGangTask {
-  static const uint regions_per_claim = 64;
-  volatile uint _next_region;
+  const uint* const _regions;
+  const uint _num;
+  volatile uint _next;
   volatile size_t _merged_regions;
 public:
-  G1TeraBackRefMergeTask() :
-    AbstractGangTask("H2 Back-Reference Merge"), _next_region(0), _merged_regions(0) { }
+  G1TeraBackRefMergeTask(const uint* regions, uint num) :
+    AbstractGangTask("H2 Back-Reference Merge"), _regions(regions), _num(num),
+    _next(0), _merged_regions(0) { }
 
   size_t merged_regions() const { return _merged_regions; }
 
@@ -430,15 +431,15 @@ public:
     GrowableArrayCHeap<uint32_t, mtGC> cards(0);
 
     while (true) {
-      const uint r0 = Atomic::fetch_and_add(&_next_region, regions_per_claim);
-      if (r0 >= G1TeraBackRefs::_num_regions) {
+      const uint i = Atomic::fetch_and_add(&_next, 1u);
+      if (i >= _num) {
         break;
       }
-      const uint r1 = MIN2(r0 + regions_per_claim, G1TeraBackRefs::_num_regions);
+      const uint r = _regions[i];
       for (uint b = 0; b < nb; b++) {
-        pos[b] = lower_bound(G1TeraBackRefs::_buffers[b], r0);
+        pos[b] = lower_bound(G1TeraBackRefs::_buffers[b], r);
       }
-      const size_t merged = G1TeraBackRefs::merge_regions(r0, r1, pos, &cards);
+      const size_t merged = G1TeraBackRefs::merge_regions(r, r + 1, pos, &cards);
       if (TeraHeapStatistics && merged > 0) {
         Atomic::add(&_merged_regions, merged);
       }
@@ -482,9 +483,38 @@ void G1TeraBackRefs::merge_buffers(WorkGang* workers) {
       const uint n_workers = workers->active_workers();
       G1TeraBackRefSortTask sort_task(n_workers);
       workers->run_task(&sort_task, n_workers);
-      G1TeraBackRefMergeTask merge_task;
-      workers->run_task(&merge_task, n_workers);
-      _merged_regions += merge_task.merged_regions();
+
+      // The regions that have entries, in order: a k-way walk over the
+      // sorted buffers that skips each region's entries by binary search
+      GrowableArrayCHeap<uint, mtGC> regions(0);
+      int* const pos = NEW_C_HEAP_ARRAY(int, _num_buffers, mtGC);
+      for (uint b = 0; b < _num_buffers; b++) {
+        pos[b] = 0;
+      }
+      while (true) {
+        uint r = _num_regions;
+        for (uint b = 0; b < _num_buffers; b++) {
+          if (pos[b] < _buffers[b]->length()) {
+            r = MIN2(r, (uint) (_buffers[b]->at(pos[b]) >> 32));
+          }
+        }
+        if (r >= _num_regions) {
+          break;
+        }
+        regions.append(r);
+        for (uint b = 0; b < _num_buffers; b++) {
+          if (pos[b] < _buffers[b]->length() && (uint) (_buffers[b]->at(pos[b]) >> 32) == r) {
+            pos[b] = lower_bound(_buffers[b], r + 1);
+          }
+        }
+      }
+      FREE_C_HEAP_ARRAY(int, pos);
+
+      if (regions.length() > 0) {
+        G1TeraBackRefMergeTask merge_task(regions.adr_at(0), (uint) regions.length());
+        workers->run_task(&merge_task, MIN2(n_workers, (uint) regions.length()));
+        _merged_regions += merge_task.merged_regions();
+      }
     }
 
     for (uint b = 0; b < _num_buffers; b++) {

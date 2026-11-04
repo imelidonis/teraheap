@@ -1044,6 +1044,11 @@ const intx ObjectAlignmentInBytes = 8;
           "cards")                                                          \
           range(1, 100)                                                     \
                                                                             \
+  product(bool, VerifyTeraBackRefRemSet, false, DIAGNOSTIC,                 \
+          "At the end of each young and mixed pause, check that every H2 "  \
+          "slot that points into an old region is in the region's "         \
+          "back-reference set (slow)")                                      \
+                                                                            \
   product(uintx, TeraHeapSize, 0,                                           \
           "(depricated?)Initial TeraHeap total size(in bytes)")             \
                                                                             \

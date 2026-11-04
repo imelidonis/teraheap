@@ -8,7 +8,11 @@
 #include "gc/shared/workgroup.hpp"
 #include "gc/teraHeap/teraHeap.hpp"
 #include "memory/allocation.inline.hpp"
+#include "memory/iterator.inline.hpp"
 #include "memory/universe.hpp"
+#include "oops/access.inline.hpp"
+#include "oops/oop.inline.hpp"
+#include "utilities/ostream.hpp"
 #include "runtime/atomic.hpp"
 #include "utilities/quickSort.hpp"
 
@@ -452,6 +456,81 @@ void G1TeraBackRefs::merge_buffers(WorkGang* workers) {
   }
 
   _rebuild = false;
+}
+
+//------------------------------------------------------------------------
+// Verification (VerifyTeraBackRefRemSet)
+//------------------------------------------------------------------------
+
+class G1TeraBackRefVerifyClosure : public BasicOopIterateClosure {
+  G1CollectedHeap* const _g1h;
+  size_t _slots;      // H2 slots that point into an old region
+  size_t _errors;
+
+  template <class T> void do_oop_work(T* p) {
+    const oop obj = RawAccess<>::oop_load(p);
+    if (obj == NULL || TeraHeap::is_in_h2(obj)) {
+      return;
+    }
+    HeapRegion* const hr = _g1h->heap_region_containing(obj);
+    if (!hr->is_old()) {
+      return;
+    }
+    _slots++;
+    const uint32_t card = G1TeraBackRefs::card_index(p);
+    G1TeraBackRefCardSet* const set = G1TeraBackRefs::set_or_null(hr->hrm_index());
+    if (set == NULL || !set->contains(card)) {
+      if (_errors < 10) {
+        thlog_or_tty->print_cr("[SHRS][VERIFY] ERROR: H2 slot " PTR_FORMAT " (card %u) -> "
+                               PTR_FORMAT " in old region %u is not in its set (%s)",
+                               p2i(p), card, p2i(obj), hr->hrm_index(),
+                               set == NULL ? "no set" : "card missing");
+      }
+      _errors++;
+    }
+  }
+
+public:
+  G1TeraBackRefVerifyClosure() :
+    _g1h(G1CollectedHeap::heap()), _slots(0), _errors(0) { }
+
+  virtual void do_oop(oop* p)       { do_oop_work(p); }
+  virtual void do_oop(narrowOop* p) { do_oop_work(p); }
+  virtual ReferenceIterationMode reference_iteration_mode() { return DO_FIELDS; }
+
+  size_t slots() const  { return _slots; }
+  size_t errors() const { return _errors; }
+};
+
+void G1TeraBackRefs::verify() {
+  assert(_valid, "only while the sets are valid");
+  TeraHeap* const th = Universe::teraHeap();
+  if (th->h2_is_empty()) {
+    return;
+  }
+
+  G1TeraBackRefVerifyClosure cl;
+  size_t objects = 0;
+
+  // Every H2 object, as TeraHeap::check_if_valid_h2() walks them
+  ::h2_start_iterate_regions();
+  for (HeapWord* region = (HeapWord*) ::h2_get_next_region(); region != NULL;
+       region = (HeapWord*) ::h2_get_next_region()) {
+    HeapWord* addr = region;
+    while (true) {
+      const oop obj = cast_to_oop(addr);
+      obj->oop_iterate(&cl);
+      objects++;
+      if (!th->check_if_valid_object(addr + obj->size())) {
+        break;
+      }
+      addr += obj->size();
+    }
+  }
+
+  thlog_or_tty->print_cr("[SHRS][VERIFY] | OBJECTS = " SIZE_FORMAT " | OLD_SLOTS = " SIZE_FORMAT
+                         " | ERRORS = " SIZE_FORMAT, objects, cl.slots(), cl.errors());
+  guarantee(cl.errors() == 0, "H2 back-reference sets miss " SIZE_FORMAT " slots", cl.errors());
 }
 
 #endif // TERA_CARDS

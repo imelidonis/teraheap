@@ -3321,6 +3321,9 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
           // now) and the H2 top is up to date
           if (G1TeraBackRefs::is_recording()) {
             G1TeraBackRefs::merge_buffers(workers());
+            if (VerifyTeraBackRefRemSet) {
+              G1TeraBackRefs::verify();
+            }
           }
 #endif
 

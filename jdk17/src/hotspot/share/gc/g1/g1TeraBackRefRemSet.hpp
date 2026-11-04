@@ -153,6 +153,11 @@ public:
   // concurrent-start pause
   static void invalidate();
 
+  // Check that every H2 slot that points into an old region is in the
+  // region's set; fails with guarantee() if one is missing. Walks all of
+  // H2: for tests (VerifyTeraBackRefRemSet).
+  static void verify();
+
   // Worker scratch of at least len bytes for a run's card values
   static uint8_t* run_states(uint worker_id, size_t len);
 

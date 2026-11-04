@@ -194,7 +194,8 @@ inline void ScanH2ObjClosure::do_oop_work(T* p) {
     if (G1TeraBackRefs::is_recording()) {
       HeapRegion* const hr = _g1h->heap_region_containing(obj);
       if (hr->is_old()) {
-        G1TeraBackRefs::record(_par_scan_state->worker_id(), hr->hrm_index(), G1TeraBackRefs::card_index(p));
+        G1TeraBackRefs::record(_par_scan_state->worker_id(), hr->hrm_index(), G1TeraBackRefs::card_index(p),
+                               G1TeraBackRefs::MovedObject);
       }
     }
 #endif
@@ -409,7 +410,8 @@ inline void H2ToH1Closure::do_oop_work(T* p) {
         (G1TeraBackRefs::is_rebuilding() || slot_is_new((void*) p))) {
       HeapRegion* const hr = _g1h->heap_region_containing(obj);
       if (hr->is_old()) {
-        G1TeraBackRefs::record(_worker_id, hr->hrm_index(), G1TeraBackRefs::card_index(p));
+        G1TeraBackRefs::record(_worker_id, hr->hrm_index(), G1TeraBackRefs::card_index(p),
+                               G1TeraBackRefs::is_rebuilding() ? G1TeraBackRefs::Rebuild : G1TeraBackRefs::DirtyCard);
       }
     }
 	
@@ -431,6 +433,9 @@ void H2ToH1Closure::mark_object(oop obj) {
 void H2ToH1Closure::begin_run(const uint8_t* first, size_t len, const void* run_start) {
   _run_states = NULL;
   _obj_header_dirty = false;
+  if (TeraHeapStatistics) {
+    G1TeraBackRefs::count_run_cards(_worker_id, first, len);
+  }
   if (!G1TeraBackRefs::is_recording() || G1TeraBackRefs::is_rebuilding()) {
     return;
   }

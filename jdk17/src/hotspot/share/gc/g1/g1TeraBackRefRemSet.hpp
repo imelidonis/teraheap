@@ -2,12 +2,14 @@
 #define SHARE_GC_G1_G1TERABACKREFREMSET_HPP
 
 #include "memory/allocation.hpp"
+#include "memory/padded.hpp"
 #include "memory/sharedDefines.h"
 #include "runtime/globals.hpp"
 #include "utilities/debug.hpp"
 #include "utilities/globalDefinitions.hpp"
 #include "utilities/growableArray.hpp"
 
+class G1CollectionSet;
 class WorkGang;
 
 #ifdef TERA_CARDS
@@ -63,6 +65,7 @@ public:
 
   // Sparse: the sorted card indices
   uint sparse_length() const           { return _len; }
+  uint sparse_capacity() const         { return _cap; }
   const uint32_t* sparse_cards() const { return _cards; }
 
   // Coarse: the chunks
@@ -107,6 +110,15 @@ public:
   // Entries: region << 32 | card
   typedef GrowableArrayCHeap<uint64_t, mtGC> Buffer;
 
+  // Why a slot was recorded (statistics)
+  enum RecordKind {
+    DirtyCard,     // card scan: a new slot on a dirty card
+    MovedObject,   // a field of an object just moved to H2
+    MovedTarget,   // an H2 slot whose object moved in this pause
+    Rebuild,       // card scan in the concurrent-start pause
+    NumRecordKinds
+  };
+
 private:
   static bool                   _enabled;
   static uint                   _num_regions;
@@ -123,10 +135,35 @@ private:
   static uint8_t**              _run_states;
   static size_t*                _run_caps;
 
+  // Statistics (TeraHeapStatistics), one per GC worker, padded
+  struct WorkerStats {
+    size_t recorded[NumRecordKinds];
+    // The cards of the runs the H2 card scan cleaned, as they were before
+    size_t cards_dirty;
+    size_t cards_young;
+    size_t cards_old;
+  };
+  static PaddedEnd<WorkerStats>* _stats;
+  enum PauseKind { YoungPause, MixedPause, ConcurrentStartPause };
+  static PauseKind _pause_kind;
+  static size_t _merge_entries;          // entries in the buffers at the merge
+  static size_t _merged_regions;
+  static double _merge_ms;
+  static size_t _buffer_peak_bytes;      // buffer memory before the merge
+  static size_t _max_total_bytes;        // largest total of the run
+  // Mixed GCs: the old regions of the collection set and their sets
+  static size_t _cset_old_regions;
+  static size_t _cset_set_cards;         // coarse sets count 256 cards per chunk
+  static size_t _cset_all_regions;
+
+  static void print_stats();
+  static void reset_stats();
+
   static void sort_buffer(uint b);
   // Add the entries of regions [r0, r1) to their sets. pos[b] is where
   // buffer b's entries of r0 start; it is advanced past r1.
-  static void merge_regions(uint r0, uint r1, int* pos, GrowableArrayCHeap<uint32_t, mtGC>* cards);
+  // Returns the number of regions whose sets were added to
+  static size_t merge_regions(uint r0, uint r1, int* pos, GrowableArrayCHeap<uint32_t, mtGC>* cards);
 
   friend class G1TeraBackRefSortTask;
   friend class G1TeraBackRefMergeTask;
@@ -144,7 +181,7 @@ public:
   static bool is_rebuilding() { return _rebuild; }
 
   // At the start of each young and mixed pause
-  static void begin_pause(bool concurrent_start);
+  static void begin_pause(bool concurrent_start, bool mixed);
   // At the end of each young and mixed pause, after the collection set is
   // freed and the H2 allocator state is updated: add the buffers to the
   // sets and empty them
@@ -157,6 +194,11 @@ public:
   // region's set; fails with guarantee() if one is missing. Walks all of
   // H2: for tests (VerifyTeraBackRefRemSet).
   static void verify();
+
+  // Statistics (TeraHeapStatistics): count the cards of a run by their
+  // state before the scan, and note the collection set of a mixed GC
+  static void count_run_cards(uint worker_id, const uint8_t* first, size_t len);
+  static void note_collection_set(G1CollectionSet* cset);
 
   // Worker scratch of at least len bytes for a run's card values
   static uint8_t* run_states(uint worker_id, size_t len);
@@ -185,8 +227,11 @@ public:
 
   // Record that H2 card 'card' may hold a reference into old region
   // 'region'. Called by GC worker 'worker_id' during a pause.
-  static void record(uint worker_id, uint region, uint32_t card) {
+  static void record(uint worker_id, uint region, uint32_t card, RecordKind kind) {
     assert(worker_id < _num_buffers, "worker id out of range: %u", worker_id);
+    if (TeraHeapStatistics) {
+      _stats[worker_id].recorded[kind]++;
+    }
     Buffer* const buf = _buffers[worker_id];
     const uint64_t entry = ((uint64_t) region << 32) | card;
     // Slots next to each other often give the same entry

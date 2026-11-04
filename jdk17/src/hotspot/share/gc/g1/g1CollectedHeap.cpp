@@ -3250,7 +3250,8 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
 #ifdef TERA_CARDS
           // H2 back-reference sets: rebuilt in the concurrent-start pause
           if (G1TeraBackRefs::is_enabled()) {
-            G1TeraBackRefs::begin_pause(collector_state()->in_concurrent_start_gc());
+            G1TeraBackRefs::begin_pause(collector_state()->in_concurrent_start_gc(),
+                                        collector_state()->in_mixed_phase());
           }
 #endif
         }
@@ -3270,6 +3271,12 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
         
 
 #ifdef TERA_CARDS
+        // H2 back-reference set statistics: the old regions this mixed GC
+        // collects, and the cards in their sets
+        if (TeraHeapStatistics && G1TeraBackRefs::is_recording() && collector_state()->in_mixed_phase()) {
+          G1TeraBackRefs::note_collection_set(collection_set());
+        }
+
         if (EnableTeraHeap) {
           ScanH2CardTable scan_h2(&per_thread_states,
                                   workers()->active_workers());

@@ -4,17 +4,21 @@
 #ifdef TERA_CARDS
 
 #include "gc/g1/g1CollectedHeap.inline.hpp"
+#include "gc/g1/g1CollectionSet.hpp"
+#include "gc/parallel/psCardTable.hpp"
 #include "gc/g1/heapRegion.inline.hpp"
 #include "gc/shared/workgroup.hpp"
 #include "gc/teraHeap/teraHeap.hpp"
 #include "memory/allocation.inline.hpp"
 #include "memory/iterator.inline.hpp"
+#include "memory/padded.inline.hpp"
 #include "memory/universe.hpp"
 #include "oops/access.inline.hpp"
 #include "oops/oop.inline.hpp"
 #include "utilities/ostream.hpp"
 #include "runtime/atomic.hpp"
 #include "utilities/quickSort.hpp"
+#include "utilities/ticks.hpp"
 
 bool                     G1TeraBackRefs::_enabled     = false;
 uint                     G1TeraBackRefs::_num_regions = 0;
@@ -27,6 +31,17 @@ bool                     G1TeraBackRefs::_valid       = false;
 bool                     G1TeraBackRefs::_rebuild     = false;
 uint8_t**                G1TeraBackRefs::_run_states  = NULL;
 size_t*                  G1TeraBackRefs::_run_caps    = NULL;
+
+PaddedEnd<G1TeraBackRefs::WorkerStats>* G1TeraBackRefs::_stats = NULL;
+G1TeraBackRefs::PauseKind G1TeraBackRefs::_pause_kind        = G1TeraBackRefs::YoungPause;
+size_t                   G1TeraBackRefs::_merge_entries     = 0;
+size_t                   G1TeraBackRefs::_merged_regions    = 0;
+double                   G1TeraBackRefs::_merge_ms          = 0.0;
+size_t                   G1TeraBackRefs::_buffer_peak_bytes = 0;
+size_t                   G1TeraBackRefs::_max_total_bytes   = 0;
+size_t                   G1TeraBackRefs::_cset_old_regions  = 0;
+size_t                   G1TeraBackRefs::_cset_set_cards    = 0;
+size_t                   G1TeraBackRefs::_cset_all_regions  = 0;
 
 // A buffer keeps its memory between pauses, up to this many entries (8MB)
 static const int max_kept_buffer_length = 1 << 20;
@@ -222,6 +237,11 @@ void G1TeraBackRefs::initialize(uint max_regions, uint max_workers) {
     _run_caps[i] = 0;
   }
 
+  _stats = PaddedArray<WorkerStats, mtGC>::create_unfreeable(max_workers);
+  for (uint i = 0; i < max_workers; i++) {
+    memset((WorkerStats*) &_stats[i], 0, sizeof(WorkerStats));
+  }
+
   _used_chunks = 0;
   _valid = false;
   _rebuild = false;
@@ -266,8 +286,12 @@ uint8_t* G1TeraBackRefs::run_states(uint worker_id, size_t len) {
   return _run_states[worker_id];
 }
 
-void G1TeraBackRefs::begin_pause(bool concurrent_start) {
+void G1TeraBackRefs::begin_pause(bool concurrent_start, bool mixed) {
   assert(_enabled, "only with TeraBackRefRemSet");
+  _pause_kind = concurrent_start ? ConcurrentStartPause : (mixed ? MixedPause : YoungPause);
+  if (TeraHeapStatistics) {
+    reset_stats();
+  }
   if (concurrent_start) {
     // Rebuild: this pause scans every non-clean H2 card
     clear_all();
@@ -322,8 +346,9 @@ static int lower_bound(G1TeraBackRefs::Buffer* buf, uint r) {
   return lo;
 }
 
-void G1TeraBackRefs::merge_regions(uint r0, uint r1, int* pos, GrowableArrayCHeap<uint32_t, mtGC>* cards) {
+size_t G1TeraBackRefs::merge_regions(uint r0, uint r1, int* pos, GrowableArrayCHeap<uint32_t, mtGC>* cards) {
   G1CollectedHeap* const g1h = G1CollectedHeap::heap();
+  size_t merged = 0;
 
   while (true) {
     // The next region with entries, in any buffer
@@ -334,7 +359,7 @@ void G1TeraBackRefs::merge_regions(uint r0, uint r1, int* pos, GrowableArrayCHea
       }
     }
     if (r >= r1) {
-      return;
+      return merged;
     }
 
     // Its cards, from every buffer
@@ -371,6 +396,7 @@ void G1TeraBackRefs::merge_regions(uint r0, uint r1, int* pos, GrowableArrayCHea
       }
     }
     set_for(r)->add(a, (uint) k);
+    merged++;
   }
 }
 
@@ -391,9 +417,12 @@ public:
 class G1TeraBackRefMergeTask : public AbstractGangTask {
   static const uint regions_per_claim = 64;
   volatile uint _next_region;
+  volatile size_t _merged_regions;
 public:
   G1TeraBackRefMergeTask() :
-    AbstractGangTask("H2 Back-Reference Merge"), _next_region(0) { }
+    AbstractGangTask("H2 Back-Reference Merge"), _next_region(0), _merged_regions(0) { }
+
+  size_t merged_regions() const { return _merged_regions; }
 
   void work(uint worker_id) {
     const uint nb = G1TeraBackRefs::_num_buffers;
@@ -409,7 +438,10 @@ public:
       for (uint b = 0; b < nb; b++) {
         pos[b] = lower_bound(G1TeraBackRefs::_buffers[b], r0);
       }
-      G1TeraBackRefs::merge_regions(r0, r1, pos, &cards);
+      const size_t merged = G1TeraBackRefs::merge_regions(r0, r1, pos, &cards);
+      if (TeraHeapStatistics && merged > 0) {
+        Atomic::add(&_merged_regions, merged);
+      }
     }
 
     FREE_C_HEAP_ARRAY(int, pos);
@@ -418,10 +450,18 @@ public:
 
 void G1TeraBackRefs::merge_buffers(WorkGang* workers) {
   assert(_valid, "only while the sets are valid");
+  const Ticks start = TeraHeapStatistics ? Ticks::now() : Ticks();
 
   size_t total = 0;
   for (uint b = 0; b < _num_buffers; b++) {
     total += (size_t) _buffers[b]->length();
+  }
+  if (TeraHeapStatistics) {
+    _merge_entries = total;
+    _buffer_peak_bytes = 0;
+    for (uint b = 0; b < _num_buffers; b++) {
+      _buffer_peak_bytes += (size_t) _buffers[b]->max_length() * sizeof(uint64_t);
+    }
   }
 
   if (total > 0) {
@@ -436,7 +476,7 @@ void G1TeraBackRefs::merge_buffers(WorkGang* workers) {
         pos[b] = 0;
       }
       GrowableArrayCHeap<uint32_t, mtGC> cards(0);
-      merge_regions(0, _num_regions, pos, &cards);
+      _merged_regions += merge_regions(0, _num_regions, pos, &cards);
       FREE_C_HEAP_ARRAY(int, pos);
     } else {
       const uint n_workers = workers->active_workers();
@@ -444,6 +484,7 @@ void G1TeraBackRefs::merge_buffers(WorkGang* workers) {
       workers->run_task(&sort_task, n_workers);
       G1TeraBackRefMergeTask merge_task;
       workers->run_task(&merge_task, n_workers);
+      _merged_regions += merge_task.merged_regions();
     }
 
     for (uint b = 0; b < _num_buffers; b++) {
@@ -456,6 +497,144 @@ void G1TeraBackRefs::merge_buffers(WorkGang* workers) {
   }
 
   _rebuild = false;
+
+  if (TeraHeapStatistics) {
+    _merge_ms = (Ticks::now() - start).seconds() * 1000.0;
+    print_stats();
+  }
+}
+
+//------------------------------------------------------------------------
+// Statistics (TeraHeapStatistics)
+//------------------------------------------------------------------------
+
+void G1TeraBackRefs::reset_stats() {
+  for (uint i = 0; i < _num_buffers; i++) {
+    memset((WorkerStats*) &_stats[i], 0, sizeof(WorkerStats));
+  }
+  _merge_entries = 0;
+  _merged_regions = 0;
+  _merge_ms = 0.0;
+  _buffer_peak_bytes = 0;
+  _cset_old_regions = 0;
+  _cset_set_cards = 0;
+  _cset_all_regions = 0;
+}
+
+void G1TeraBackRefs::count_run_cards(uint worker_id, const uint8_t* first, size_t len) {
+  WorkerStats& s = _stats[worker_id];
+  for (size_t i = 0; i < len; i++) {
+    const int v = first[i];
+    if (PSCardTable::card_is_dirty(v)) {
+      s.cards_dirty++;
+    } else if (PSCardTable::card_is_newgen(v)) {
+      s.cards_young++;
+    } else if (PSCardTable::card_is_oldgen(v)) {
+      s.cards_old++;
+    }
+  }
+}
+
+class G1TeraBackRefCSetClosure : public HeapRegionClosure {
+public:
+  size_t _old_regions;
+  size_t _set_cards;
+  size_t _all_regions;
+  G1TeraBackRefCSetClosure() : _old_regions(0), _set_cards(0), _all_regions(0) { }
+
+  bool do_heap_region(HeapRegion* hr) {
+    if (!hr->is_old()) {
+      return false;
+    }
+    _old_regions++;
+    const G1TeraBackRefCardSet* const set = G1TeraBackRefs::set_or_null(hr->hrm_index());
+    if (set != NULL) {
+      switch (set->form()) {
+        case G1TeraBackRefCardSet::Sparse: _set_cards += set->sparse_length(); break;
+        case G1TeraBackRefCardSet::Coarse: _set_cards += set->chunk_count() << G1TeraBackRefCardSet::chunk_card_shift; break;
+        case G1TeraBackRefCardSet::All:    _all_regions++; break;
+      }
+    }
+    return false;
+  }
+};
+
+void G1TeraBackRefs::note_collection_set(G1CollectionSet* cset) {
+  G1TeraBackRefCSetClosure cl;
+  cset->iterate(&cl);
+  _cset_old_regions = cl._old_regions;
+  _cset_set_cards = cl._set_cards;
+  _cset_all_regions = cl._all_regions;
+}
+
+void G1TeraBackRefs::print_stats() {
+  size_t rec[NumRecordKinds] = { 0, 0, 0, 0 };
+  size_t dirty = 0, young = 0, old = 0;
+  for (uint i = 0; i < _num_buffers; i++) {
+    for (int k = 0; k < NumRecordKinds; k++) {
+      rec[k] += _stats[i].recorded[k];
+    }
+    dirty += _stats[i].cards_dirty;
+    young += _stats[i].cards_young;
+    old += _stats[i].cards_old;
+  }
+
+  size_t sparse_sets = 0, sparse_cards = 0, coarse_sets = 0, coarse_chunks = 0, all_sets = 0;
+  size_t set_objects = 0, sparse_bytes = 0, coarse_bytes = 0;
+  for (uint r = 0; r < _num_regions; r++) {
+    const G1TeraBackRefCardSet* const set = _sets[r];
+    if (set == NULL) {
+      continue;
+    }
+    set_objects++;
+    sparse_bytes += (size_t) set->sparse_capacity() * sizeof(uint32_t);
+    coarse_bytes += set->chunk_words() * sizeof(uint64_t);
+    switch (set->form()) {
+      case G1TeraBackRefCardSet::Sparse: sparse_sets++; sparse_cards += set->sparse_length(); break;
+      case G1TeraBackRefCardSet::Coarse: coarse_sets++; coarse_chunks += set->chunk_count(); break;
+      case G1TeraBackRefCardSet::All:    all_sets++; break;
+    }
+  }
+
+  size_t scratch_bytes = 0;
+  size_t buffer_bytes = 0;
+  for (uint i = 0; i < _num_buffers; i++) {
+    scratch_bytes += _run_caps[i];
+    buffer_bytes += (size_t) _buffers[i]->max_length() * sizeof(uint64_t);
+  }
+  const size_t index_bytes = (size_t) _num_regions * sizeof(G1TeraBackRefCardSet*);
+  const size_t sets_bytes = set_objects * sizeof(G1TeraBackRefCardSet) + sparse_bytes + coarse_bytes;
+  const size_t total_bytes = index_bytes + sets_bytes + buffer_bytes + scratch_bytes;
+  // During the pause the buffers were at their largest
+  const size_t peak_bytes = index_bytes + sets_bytes + MAX2(buffer_bytes, _buffer_peak_bytes) + scratch_bytes;
+  _max_total_bytes = MAX2(_max_total_bytes, peak_bytes);
+
+  const char* const tag = _pause_kind == MixedPause ? "MIXED" :
+                          (_pause_kind == ConcurrentStartPause ? "CONC_START" : "YOUNG");
+
+  thlog_or_tty->print_cr("[SHRS] | GC = %s | RECORDED_DIRTY = " SIZE_FORMAT " | RECORDED_MOVED_OBJECT = " SIZE_FORMAT
+                         " | RECORDED_MOVED_TARGET = " SIZE_FORMAT " | RECORDED_REBUILD = " SIZE_FORMAT
+                         " | ENTRIES = " SIZE_FORMAT " | MERGED_REGIONS = " SIZE_FORMAT " | MERGE_MS = %.3f"
+                         " | SPARSE_SETS = " SIZE_FORMAT " (CARDS = " SIZE_FORMAT ") | COARSE_SETS = " SIZE_FORMAT
+                         " (CHUNKS = " SIZE_FORMAT ") | ALL_SETS = " SIZE_FORMAT,
+                         tag, rec[DirtyCard], rec[MovedObject], rec[MovedTarget], rec[Rebuild],
+                         _merge_entries, _merged_regions, _merge_ms,
+                         sparse_sets, sparse_cards, coarse_sets, coarse_chunks, all_sets);
+  thlog_or_tty->print_cr("[SHRS][MEM] | GC = %s | SPARSE_BYTES = " SIZE_FORMAT " | COARSE_BYTES = " SIZE_FORMAT
+                         " | SET_OBJECTS = " SIZE_FORMAT " | INDEX_BYTES = " SIZE_FORMAT
+                         " | BUFFER_BYTES = " SIZE_FORMAT " | BUFFER_PEAK_BYTES = " SIZE_FORMAT
+                         " | SCRATCH_BYTES = " SIZE_FORMAT " | TOTAL_BYTES = " SIZE_FORMAT
+                         " | PAUSE_PEAK_BYTES = " SIZE_FORMAT " | MAX_PAUSE_PEAK_BYTES = " SIZE_FORMAT,
+                         tag, sparse_bytes, coarse_bytes, set_objects, index_bytes, buffer_bytes, _buffer_peak_bytes,
+                         scratch_bytes, total_bytes, peak_bytes, _max_total_bytes);
+  thlog_or_tty->print_cr("[SHRS][CARDS] | GC = %s | DIRTY = " SIZE_FORMAT " | YOUNG = " SIZE_FORMAT " | OLD = " SIZE_FORMAT,
+                         tag, dirty, young, old);
+  if (_pause_kind == MixedPause) {
+    // What a scan of the sets would visit, against the old cards scanned now
+    thlog_or_tty->print_cr("[SHRS][CSET] | OLD_REGIONS = " SIZE_FORMAT " | SET_CARDS = " SIZE_FORMAT
+                           " | ALL_SETS = " SIZE_FORMAT " | OLD_CARDS_SCANNED = " SIZE_FORMAT,
+                           _cset_old_regions, _cset_set_cards, _cset_all_regions, old);
+  }
 }
 
 //------------------------------------------------------------------------

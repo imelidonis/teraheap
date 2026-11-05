@@ -119,6 +119,22 @@ class G1Analytics: public CHeapObj<mtGC> {
   G1H2Samples* _h2_chunk_cost_samples;
 #endif
 
+#ifdef TERA_CARDS
+  // H2 card scan (TeraH2ScanPauseModel), in ms per card, averaged over
+  // the GC workers like G1's own card scan: the walk of the H2 card table
+  // (per card-table entry), the scan of the runs the walk finds, and the
+  // scan of the old cards of the back-reference sets (per set entry: a
+  // card in several sets counts once per set). And the cards the
+  // walk scans: in young-only and mixed pauses that skip old cards, and in
+  // pauses that walk every old card (full walk).
+  TruncatedSeq* _h2_walk_cost_per_card_ms_seq;
+  TruncatedSeq* _h2_scan_cost_per_card_ms_seq;
+  TruncatedSeq* _h2_set_scan_cost_per_entry_ms_seq;
+  TruncatedSeq* _young_h2_walk_scanned_cards_seq;
+  TruncatedSeq* _mixed_h2_walk_scanned_cards_seq;
+  TruncatedSeq* _full_h2_walk_scanned_cards_seq;
+#endif
+
   // Statistics kept per GC stoppage, pause or full.
   TruncatedSeq* _recent_prev_end_times_for_all_gcs_sec;
 
@@ -204,6 +220,13 @@ public:
   uint h2_chunk_cost_num_samples() const { return _h2_chunk_cost_samples->num(); }
   double h2_chunk_cost_percentile_per_byte_ms() const { return _h2_chunk_cost_samples->percentile(); }
 #endif
+#ifdef TERA_CARDS
+  void report_h2_walk_cost_per_card_ms(double cost_per_card_ms);
+  void report_h2_scan_cost_per_card_ms(double cost_per_card_ms);
+  void report_h2_set_scan_cost_per_entry_ms(double cost_per_entry_ms);
+  // full_walk: the walk scanned the old cards too
+  void report_h2_walk_scanned_cards(double cards, bool for_young_gc, bool full_walk);
+#endif
   void report_young_other_cost_per_region_ms(double other_cost_per_region_ms);
   void report_non_young_other_cost_per_region_ms(double other_cost_per_region_ms);
   void report_constant_other_time_ms(double constant_other_time_ms);
@@ -241,6 +264,18 @@ public:
   // chunk cost was reported, the file cost above (pessimistic).
   double predict_h2_chunk_copy_time_ms(size_t h2_bytes_to_copy, bool during_concurrent_mark) const;
   double predict_h2_chunk_copy_time_ms_conservative(size_t h2_bytes_to_copy, bool during_concurrent_mark) const;
+#endif
+
+#ifdef TERA_CARDS
+  // No samples yet: 0 (nothing is known about H2 yet)
+  double predict_h2_walk_time_ms(size_t walked_cards) const;
+  double predict_h2_scan_time_ms(size_t scanned_cards) const;
+  // For 'set_entries' set entries. Falls back to the cost per card of the
+  // walk's runs before the first set scan
+  double predict_h2_set_scan_time_ms(size_t set_entries) const;
+  // Cards the walk of the next pause scans. A mixed pause without samples
+  // uses the young-only ones; a full walk without samples uses 'fallback'
+  size_t predict_h2_walk_scanned_cards(bool for_young_gc, bool full_walk, size_t fallback) const;
 #endif
 
   double predict_constant_other_time_ms() const;

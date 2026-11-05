@@ -247,6 +247,66 @@ public:
   double predict_region_non_copy_time_ms(HeapRegion* hr, bool for_young_gc) const;
   double predict_region_total_time_ms(HeapRegion* hr, bool for_young_gc, bool h2_conservative = false) const;
 
+#ifdef TERA_CARDS
+  // Pause-time model of the H2 card scan (TeraH2ScanPauseModel).
+  //
+  // The H2 card scan runs outside G1's timed phases, so without the model
+  // it is part of the "constant other" time, one average over all pauses.
+  // With the model, G1 learns the cost per card of the walk of the H2 card
+  // table, of the runs it scans and of the back-reference set scan, and
+  // predicts:
+  //  - for every pause: the walk, and the dirty and young cards it scans
+  //    (in a mixed GC without the set scan: every old card)
+  //  - for each old region of a mixed GC: the cards of its set
+  // The region part enters the pause-time checks of the collection set and
+  // of the optional regions, but not the regions' GC efficiency (their
+  // ranking), unless TeraH2ScanCostInEfficiency.
+
+  // Measure the H2 card scan of each pause (for the model or statistics)
+  static bool h2_scan_measured() { return EnableTeraHeap && (TeraH2ScanPauseModel || TeraHeapStatistics); }
+
+  // The H2 card scan time of a pause that does not depend on the old
+  // regions of the collection set
+  double predict_h2_base_time_ms() const;
+  // The set scan time of old region hr in a mixed GC (0 when mixed GCs do
+  // not scan the sets)
+  double predict_region_h2_scan_time_ms(HeapRegion* hr) const;
+
+  // At the start of the H2 card scan (TeraHeapStatistics): the prediction
+  // for this pause, printed with the measurement
+  void record_h2_scan_prediction();
+  // After the H2 card walk of a pause. The times are summed over the
+  // workers; 'full_walk': it scanned the old cards too
+  void record_h2_walk(double task_ms, uint workers, double sum_walk_ms, double sum_scan_ms,
+                      size_t walked_cards, size_t scanned_cards, bool full_walk);
+  // After each scan of the back-reference sets of a pause. 'set_entries':
+  // the summed set sizes of the regions it scanned for
+  void record_h2_set_scan(double task_ms, uint workers, double sum_scan_ms, size_t scanned_cards,
+                          size_t set_entries);
+
+private:
+  double _h2_task_ms = 0.0;          // wall time of the H2 scan tasks of this pause
+  double _h2_walk_ms = 0.0;          // average per worker: walking the card table
+  double _h2_scan_ms = 0.0;          // average per worker: scanning the walk's runs
+  double _h2_set_scan_ms = 0.0;      // average per worker: scanning set cards
+  size_t _h2_walked_cards = 0;
+  size_t _h2_walk_scanned_cards = 0;
+  size_t _h2_set_scanned_cards = 0;
+  size_t _h2_set_entries = 0;
+  bool   _h2_walk_ran = false;
+  bool   _h2_full_walk = false;
+  double _h2_predicted_ms = 0.0;
+
+  // H2 card-table entries up to the H2 top
+  size_t h2_used_cards() const;
+  // Old cards a full walk scans: learned, or the last concurrent H2 root
+  // scan's count
+  size_t h2_full_walk_cards() const;
+  void report_h2_card_scan(bool for_young_gc, bool update_stats);
+
+public:
+#endif
+
   void cset_regions_freed() {
     bool update = should_update_surv_rate_group_predictors();
 

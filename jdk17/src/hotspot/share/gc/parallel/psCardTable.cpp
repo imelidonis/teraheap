@@ -33,6 +33,7 @@
 #include "memory/iterator.inline.hpp"
 #include "oops/access.inline.hpp"
 #include "oops/oop.inline.hpp"
+#include "runtime/os.hpp"
 #include "runtime/prefetch.inline.hpp"
 #include "utilities/align.hpp"
 
@@ -357,7 +358,8 @@ void PSCardTable::h2_scavenge_contents_parallel(
                             H2ToH1Closure* cl,
 													  uint stripe_number, //_worker_id
 													  uint stripe_total,  //total gc threads
-													  bool scan_old       //the old cards are scanned : mixed gc, young + initial marking gc
+													  bool scan_old,      //the old cards are scanned : mixed gc, young + initial marking gc
+                            H2WalkStats* stats
                             ) {
                      
   ObjectStartArray* start_array = Universe::teraHeap()->h2_start_array();
@@ -413,6 +415,10 @@ void PSCardTable::h2_scavenge_contents_parallel(
 		if (worker_end_card > end_card) {
 			worker_end_card = end_card;
 		}
+
+    if (stats != NULL) {
+      stats->walked_cards += pointer_delta(worker_end_card, worker_start_card, sizeof(CardValue));
+    }
  
 		// We do not want to scan objects more than once. In order to accomplish
 		// this, we assert that any object with an object head inside our
@@ -516,8 +522,13 @@ void PSCardTable::h2_scavenge_contents_parallel(
                "Following clean card: %p must be less than worker end card %p",
                following_clean_card, worker_end_card);
 
+        const jlong scan_start = stats != NULL ? os::elapsed_counter() : 0;
         last_scanned = h2_scan_card_range(cl, first_unclean_card, following_clean_card,
                                           last_scanned, first_object_within_slice, sp_top);
+        if (stats != NULL) {
+          stats->scan_ticks += os::elapsed_counter() - scan_start;
+          stats->scanned_cards += pointer_delta(following_clean_card, first_unclean_card, sizeof(CardValue));
+        }
       }
 			// "current_card" is still the "following_clean_card" or
 			// the current_card is >= the worker_end_card so the

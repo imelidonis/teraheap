@@ -30,6 +30,7 @@ size_t                   G1TeraBackRefs::_used_chunks = 0;
 bool                     G1TeraBackRefs::_valid       = false;
 bool                     G1TeraBackRefs::_rebuild     = false;
 bool                     G1TeraBackRefs::_complete    = false;
+size_t                   G1TeraBackRefs::_last_root_scan_cards = 0;
 uint8_t**                G1TeraBackRefs::_run_states  = NULL;
 size_t*                  G1TeraBackRefs::_run_caps    = NULL;
 
@@ -401,6 +402,18 @@ size_t G1TeraBackRefs::merge_regions(uint r0, uint r1, int* pos, GrowableArrayCH
   }
 }
 
+size_t G1TeraBackRefs::set_card_count(uint region, size_t all_cards) {
+  const G1TeraBackRefCardSet* const set = set_or_null(region);
+  if (set == NULL) {
+    return 0;
+  }
+  switch (set->form()) {
+    case G1TeraBackRefCardSet::Sparse: return set->sparse_length();
+    case G1TeraBackRefCardSet::Coarse: return set->chunk_count() << G1TeraBackRefCardSet::chunk_card_shift;
+    default:                           return all_cards;
+  }
+}
+
 bool G1TeraBackRefs::add_concurrent(uint region, uint32_t* a, size_t n) {
   assert(_valid, "only while the sets are valid");
   assert(region < _num_regions, "region out of range: %u", region);
@@ -701,6 +714,7 @@ G1TeraBackRefScan::CardList*  G1TeraBackRefScan::_done           = NULL;
 volatile int                  G1TeraBackRefScan::_next           = 0;
 HeapWord*                     G1TeraBackRefScan::_h2_top         = NULL;
 uint                          G1TeraBackRefScan::_cset_listed    = 0;
+size_t                        G1TeraBackRefScan::_listed_entries = 0;
 const char*                   G1TeraBackRefScan::_mode           = "OFF";
 size_t                        G1TeraBackRefScan::_initial_cards  = 0;
 size_t                        G1TeraBackRefScan::_optional_cards = 0;
@@ -753,6 +767,7 @@ class G1TeraBackRefListClosure : public HeapRegionClosure {
   const uint32_t _top_card;     // cards at or above it hold no object yet
   const GrowableArrayCHeap<uint32_t, mtGC>* const _done;
   GrowableArrayCHeap<uint32_t, mtGC>* const _out;
+  size_t _entries;              // summed set sizes, as set_card_count counts them
 
   void add(uint32_t card) {
     if (card < _top_card && card_is_old(_ct, card) && !sorted_contains(_done, card)) {
@@ -764,9 +779,10 @@ public:
   G1TeraBackRefListClosure(uint from, PSCardTable* ct, uint32_t top_card,
                            const GrowableArrayCHeap<uint32_t, mtGC>* done,
                            GrowableArrayCHeap<uint32_t, mtGC>* out) :
-    _from(from), _index(0), _ct(ct), _top_card(top_card), _done(done), _out(out) { }
+    _from(from), _index(0), _ct(ct), _top_card(top_card), _done(done), _out(out), _entries(0) { }
 
   uint count() const { return _index; }
+  size_t entries() const { return _entries; }
 
   bool do_heap_region(HeapRegion* hr) {
     const uint i = _index++;
@@ -779,6 +795,7 @@ public:
     }
     switch (set->form()) {
       case G1TeraBackRefCardSet::Sparse: {
+        _entries += set->sparse_length();
         const uint32_t* const cards = set->sparse_cards();
         for (uint k = 0; k < set->sparse_length(); k++) {
           add(cards[k]);
@@ -786,6 +803,7 @@ public:
         break;
       }
       case G1TeraBackRefCardSet::Coarse: {
+        _entries += set->chunk_count() << G1TeraBackRefCardSet::chunk_card_shift;
         const size_t chunks = set->chunk_words() * BitsPerWord;
         for (size_t c = 0; c < chunks; c++) {
           if (set->chunk_is_set(c)) {
@@ -817,6 +835,7 @@ void G1TeraBackRefScan::list_cards(G1CollectionSet* cset) {
   G1TeraBackRefListClosure cl(_cset_listed, G1CollectedHeap::heap()->th_card_table(), top_card, _done, _todo);
   cset->iterate(&cl);
   _cset_listed = cl.count();
+  _listed_entries = cl.entries();
 
   // Sorted and unique: a card in several sets is scanned once
   if (_todo->length() > 1) {
@@ -841,6 +860,7 @@ void G1TeraBackRefScan::list_cards(G1CollectionSet* cset) {
 void G1TeraBackRefScan::begin_pause(G1CollectionSet* cset, bool mixed) {
   _active = false;
   _mode = "OFF";
+  _listed_entries = 0;
   _initial_cards = 0;
   _optional_cards = 0;
   _list_ms = 0.0;
@@ -905,7 +925,7 @@ bool G1TeraBackRefScan::prepare_increment(G1CollectionSet* cset) {
   return _todo->length() > 0;
 }
 
-void G1TeraBackRefScan::scan(H2ToH1Closure* cl, uint worker_id) {
+size_t G1TeraBackRefScan::scan(H2ToH1Closure* cl, uint worker_id) {
   assert(_active, "only when the pause scans the sets");
   PSCardTable* const ct = G1CollectedHeap::heap()->th_card_table();
   TeraHeap* const th = Universe::teraHeap();
@@ -949,6 +969,7 @@ void G1TeraBackRefScan::scan(H2ToH1Closure* cl, uint worker_id) {
     G1TeraBackRefs::_stats[worker_id].set_cards_scanned += scanned;
     G1TeraBackRefs::_stats[worker_id].set_cards_skipped += skipped;
   }
+  return scanned;
 }
 
 void G1TeraBackRefScan::end_pause() {

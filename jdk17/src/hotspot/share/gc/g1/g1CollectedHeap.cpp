@@ -62,6 +62,8 @@
 #include "gc/g1/g1RootProcessor.hpp"
 #include "gc/g1/g1SATBMarkQueueSet.hpp"
 #include "gc/g1/g1TeraBackRefRemSet.hpp"
+#include "runtime/os.hpp"
+#include "runtime/timer.hpp"
 #include "gc/g1/g1ThreadLocalData.hpp"
 #include "gc/g1/g1Trace.hpp"
 #include "gc/g1/g1ServiceThread.hpp"
@@ -122,11 +124,26 @@
 size_t G1CollectedHeap::_humongous_object_threshold_in_words = 0;
 
 #ifdef TERA_CARDS
+// What the GC workers of an H2 scan task did, summed over the workers,
+// for the pause-time model (TeraH2ScanPauseModel, see G1Policy)
+struct H2ScanTaskStats {
+  volatile jlong  walk_ticks;     // walking the card table
+  volatile jlong  scan_ticks;     // scanning cards
+  volatile size_t walked_cards;
+  volatile size_t scanned_cards;
+  H2ScanTaskStats() : walk_ticks(0), scan_ticks(0), walked_cards(0), scanned_cards(0) { }
+  double walk_ms() const { return TimeHelper::counter_to_millis(walk_ticks); }
+  double scan_ms() const { return TimeHelper::counter_to_millis(scan_ticks); }
+};
+
 class ScanH2CardTable : public AbstractGangTask {
 protected:
   G1CollectedHeap* _g1h;
   G1ParScanThreadStateSet* _per_thread_states;
   uint _num_workers;
+  const bool _measure;
+  bool _scan_old;
+  H2ScanTaskStats _stats;
 
 public:
   ScanH2CardTable(G1ParScanThreadStateSet* per_thread_states,
@@ -134,8 +151,14 @@ public:
     AbstractGangTask("Scan H2 Cards"),
     _g1h(G1CollectedHeap::heap()),
     _per_thread_states(per_thread_states),
-    _num_workers(num_workers)
+    _num_workers(num_workers),
+    _measure(G1Policy::h2_scan_measured()),
+    _scan_old(false)
   { }
+
+  const H2ScanTaskStats& stats() const { return _stats; }
+  // The walk scanned the old cards too
+  bool scanned_old() const { return _scan_old; }
 
   void work(uint worker_id) {
     if (!EnableTeraHeap) return;
@@ -155,7 +178,19 @@ public:
     const bool scan_old = _g1h->collector_state()->th_should_scan_old_cards() &&
                           !G1TeraBackRefScan::is_active() &&
                           !(TeraConcurrentH2RootScan && _g1h->collector_state()->in_concurrent_start_gc());
-    _g1h->th_card_table()->h2_scavenge_contents_parallel(&cl, worker_id, _num_workers, scan_old);
+    _scan_old = scan_old;   // the same in every worker
+    if (!_measure) {
+      _g1h->th_card_table()->h2_scavenge_contents_parallel(&cl, worker_id, _num_workers, scan_old);
+      return;
+    }
+    PSCardTable::H2WalkStats ws;
+    const jlong start = os::elapsed_counter();
+    _g1h->th_card_table()->h2_scavenge_contents_parallel(&cl, worker_id, _num_workers, scan_old, &ws);
+    const jlong total = os::elapsed_counter() - start;
+    Atomic::add(&_stats.walk_ticks, MAX2(total - ws.scan_ticks, (jlong) 0));
+    Atomic::add(&_stats.scan_ticks, ws.scan_ticks);
+    Atomic::add(&_stats.walked_cards, ws.walked_cards);
+    Atomic::add(&_stats.scanned_cards, ws.scanned_cards);
   }
 };
 
@@ -169,18 +204,28 @@ public:
 class ScanH2BackRefSetsTask : public AbstractGangTask {
   G1CollectedHeap* _g1h;
   G1ParScanThreadStateSet* _per_thread_states;
+  const bool _measure;
+  H2ScanTaskStats _stats;
 
 public:
   ScanH2BackRefSetsTask(G1ParScanThreadStateSet* per_thread_states) :
     AbstractGangTask("Scan H2 Back-Reference Sets"),
     _g1h(G1CollectedHeap::heap()),
-    _per_thread_states(per_thread_states) { }
+    _per_thread_states(per_thread_states),
+    _measure(G1Policy::h2_scan_measured()) { }
+
+  const H2ScanTaskStats& stats() const { return _stats; }
 
   void work(uint worker_id) {
     G1ParScanThreadState* pss = _per_thread_states->state_for_worker(worker_id);
     H2ToH1Closure cl(_g1h, pss, worker_id);
     cl.set_set_scan();
-    G1TeraBackRefScan::scan(&cl, worker_id);
+    const jlong start = _measure ? os::elapsed_counter() : 0;
+    const size_t cards = G1TeraBackRefScan::scan(&cl, worker_id);
+    if (_measure) {
+      Atomic::add(&_stats.scan_ticks, os::elapsed_counter() - start);
+      Atomic::add(&_stats.scanned_cards, cards);
+    }
   }
 };
 #endif
@@ -1850,6 +1895,14 @@ jint G1CollectedHeap::initialize() {
     warning("TeraBackRefRemSetScan needs -XX:+EnableTeraHeap and -XX:+TeraBackRefRemSet; turned off");
     FLAG_SET_DEFAULT(TeraBackRefRemSetScan, false);
   }
+  if (TeraH2ScanPauseModel && !EnableTeraHeap) {
+    warning("TeraH2ScanPauseModel needs -XX:+EnableTeraHeap; turned off");
+    FLAG_SET_DEFAULT(TeraH2ScanPauseModel, false);
+  }
+  if (TeraH2ScanCostInEfficiency && !TeraH2ScanPauseModel) {
+    warning("TeraH2ScanCostInEfficiency needs -XX:+TeraH2ScanPauseModel; turned off");
+    FLAG_SET_DEFAULT(TeraH2ScanCostInEfficiency, false);
+  }
 #endif
 
   size_t max_cards_per_region = ((size_t)1 << (sizeof(CardIdx_t)*BitsPerByte-1)) - 1;
@@ -3325,11 +3378,29 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
           ScanH2CardTable scan_h2(&per_thread_states,
                                   workers()->active_workers());
 
+          // Pause-time model: the prediction for this pause, to print it
+          // next to what the scan takes
+          if (TeraHeapStatistics) {
+            policy()->record_h2_scan_prediction();
+          }
+
           Tickspan task_time = run_task_timed(&scan_h2);
+          if (G1Policy::h2_scan_measured()) {
+            const H2ScanTaskStats& st = scan_h2.stats();
+            policy()->record_h2_walk(task_time.seconds() * 1000.0, workers()->active_workers(),
+                                     st.walk_ms(), st.scan_ms(), st.walked_cards, st.scanned_cards,
+                                     scan_h2.scanned_old());
+          }
 
           if (G1TeraBackRefScan::is_active()) {
             ScanH2BackRefSetsTask scan_sets(&per_thread_states);
-            task_time += run_task_timed(&scan_sets);
+            const Tickspan sets_time = run_task_timed(&scan_sets);
+            task_time += sets_time;
+            if (G1Policy::h2_scan_measured()) {
+              policy()->record_h2_set_scan(sets_time.seconds() * 1000.0, workers()->active_workers(),
+                                           scan_sets.stats().scan_ms(), scan_sets.stats().scanned_cards,
+                                           G1TeraBackRefScan::listed_entries());
+            }
           }
 
           if (TeraHeapStatistics)
@@ -4159,7 +4230,12 @@ void G1CollectedHeap::evacuate_optional_collection_set(G1ParScanThreadStateSet* 
     // The old H2 cards of the new regions' back-reference sets
     if (G1TeraBackRefScan::is_active() && G1TeraBackRefScan::prepare_increment(&_collection_set)) {
       ScanH2BackRefSetsTask task(per_thread_states);
-      workers()->run_task(&task);
+      const Tickspan task_time = run_task_timed(&task);
+      if (G1Policy::h2_scan_measured()) {
+        policy()->record_h2_set_scan(task_time.seconds() * 1000.0, workers()->active_workers(),
+                                     task.stats().scan_ms(), task.stats().scanned_cards,
+                                     G1TeraBackRefScan::listed_entries());
+      }
     }
 #endif
 

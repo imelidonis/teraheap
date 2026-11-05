@@ -137,6 +137,7 @@ private:
   // with TeraConcurrentH2RootScan, when the concurrent H2 root scan has
   // added its slots
   static bool                   _complete;
+  static size_t                 _last_root_scan_cards;
 
   // Per worker: a copy of the cards of the run being scanned, as they
   // were before the scan (see H2ToH1Closure::begin_run())
@@ -233,6 +234,17 @@ public:
 
   static void count_skipped_group(uint worker_id) { _stats[worker_id].set_groups_skipped++; }
 
+  // Pause-time model (TeraH2ScanPauseModel): the H2 cards the set of
+  // 'region' stands for, or 0 if it has none. A coarse set counts every
+  // card of its chunks; a set of the form All counts 'all_cards' (the
+  // old cards a full walk scans)
+  static size_t set_card_count(uint region, size_t all_cards);
+
+  // Non-clean H2 cards the last concurrent H2 root scan visited (0 if
+  // none ran): an estimate of the cards a full old-card walk scans
+  static size_t last_root_scan_cards() { return _last_root_scan_cards; }
+  static void set_last_root_scan_cards(size_t cards) { _last_root_scan_cards = cards; }
+
   // Worker scratch of at least len bytes for a run's card values
   static uint8_t* run_states(uint worker_id, size_t len);
 
@@ -301,6 +313,7 @@ class G1TeraBackRefScan : AllStatic {
   static volatile int  _next;      // claim index into _todo
   static HeapWord*     _h2_top;    // H2 top at the start of the pause
   static uint          _cset_listed; // collection set entries already listed
+  static size_t        _listed_entries; // summed set sizes of the regions the last list_cards listed
 
   // Statistics (TeraHeapStatistics)
   static const char*   _mode;
@@ -326,8 +339,14 @@ public:
   // True if this pause listed the card (verification)
   static bool was_listed(uint32_t card);
 
-  // A GC worker scans its share of the listed cards
-  static void scan(H2ToH1Closure* cl, uint worker_id);
+  // A GC worker scans its share of the listed cards. Returns the number
+  // of cards it scanned
+  static size_t scan(H2ToH1Closure* cl, uint worker_id);
+
+  // Pause-time model: the summed set sizes (set_card_count) of the
+  // regions whose cards the current phase scans. A card in several sets
+  // counts once per set, as in the model's per-region prediction.
+  static size_t listed_entries() { return _listed_entries; }
 
   // At the end of the pause
   static void end_pause();

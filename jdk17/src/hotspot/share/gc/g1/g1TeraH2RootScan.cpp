@@ -28,7 +28,7 @@ typedef GrowableArrayCHeap<uint32_t, mtGC> CardBuffer;
 
 // Statistics (TeraHeapStatistics)
 struct G1TeraH2RootScanStats {
-  size_t cards;            // non-clean cards visited
+  size_t cards;            // non-clean cards visited (always counted)
   size_t cleaned;          // old cards cleaned
   size_t old_slots;
   size_t humongous_slots;
@@ -244,6 +244,7 @@ public:
     HeapWord* cached_obj = NULL;
     HeapWord* cached_end = NULL;
     bool aborted = false;
+    size_t cards_visited = 0;
 
     while (!aborted) {
       const size_t c0 = Atomic::fetch_and_add(&_next_claim, _cards_per_claim);
@@ -273,9 +274,7 @@ public:
         HeapWord* const card_end = MIN2(ct->addr_for(c + 1), _h2_top);
         const MemRegion mr(card_start, card_end);
 
-        if (stats != NULL) {
-          stats->cards++;
-        }
+        cards_visited++;
         cl.begin_card(G1TeraBackRefs::card_index(card_start));
 
         HeapWord* p;
@@ -327,9 +326,10 @@ public:
       buf.clear_and_deallocate();
     }
 
+    // Always counted: the pause-time model's estimate of a full old-card walk
+    Atomic::add(&_sum.cards, cards_visited);
     if (stats != NULL) {
       local.cpu_ns = os::current_thread_cpu_time() - cpu_start;
-      Atomic::add(&_sum.cards, local.cards);
       Atomic::add(&_sum.cleaned, local.cleaned);
       Atomic::add(&_sum.old_slots, local.old_slots);
       Atomic::add(&_sum.humongous_slots, local.humongous_slots);
@@ -369,6 +369,9 @@ void G1TeraH2RootScan::scan(G1ConcurrentMark* cm, WorkGang* workers, uint n_work
     workers->run_task(&task, n_workers);
     stats = task.stats();
     scanned = true;
+    if (!cm->has_aborted()) {
+      G1TeraBackRefs::set_last_root_scan_cards(stats.cards);
+    }
   }
 
   // In the suspendible thread set, so no Full GC runs between the check

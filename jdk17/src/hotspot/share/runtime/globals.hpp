@@ -1054,6 +1054,19 @@ const intx ObjectAlignmentInBytes = 8;
           "of the old regions they collect, instead of every old H2 card. " \
           "Needs TeraBackRefRemSet")                                        \
                                                                             \
+  product(bool, TeraH2ScanPauseModel, false,                                \
+          "G1 learns the cost of the H2 card scan and predicts it: per "    \
+          "pause (walk of the H2 card table and the cards it scans) and, "  \
+          "with TeraBackRefRemSetScan, per old region (the cards of its "   \
+          "back-reference set), for the pause-time checks of the "          \
+          "collection set. Without it, the scan is part of G1's constant "  \
+          "other time")                                                     \
+                                                                            \
+  product(bool, TeraH2ScanCostInEfficiency, false,                          \
+          "With TeraH2ScanPauseModel, also count a region's H2 set-scan "   \
+          "cost in its GC efficiency, so regions with many H2 back "        \
+          "references rank lower as mixed GC candidates")                   \
+                                                                            \
   product(bool, TeraConcurrentH2RootScan, false,                            \
           "Scan the old H2 cards during concurrent marking, before the "    \
           "mark loop, instead of in the concurrent-start pause: mark and "  \

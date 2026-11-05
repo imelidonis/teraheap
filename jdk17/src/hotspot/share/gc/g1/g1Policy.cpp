@@ -41,6 +41,12 @@
 #include "gc/g1/g1YoungGenSizer.hpp"
 #include "gc/g1/heapRegion.inline.hpp"
 #include "gc/g1/heapRegionRemSet.hpp"
+#ifdef TERA_CARDS
+#include "gc/g1/g1TeraBackRefRemSet.hpp"
+#include "gc/teraHeap/teraHeap.hpp"
+#include "memory/universe.hpp"
+#include "utilities/ostream.hpp"
+#endif
 #include "gc/shared/concurrentGCBreakpoints.hpp"
 #include "gc/shared/gcPolicyCounters.hpp"
 #include "logging/log.hpp"
@@ -530,6 +536,20 @@ void G1Policy::record_collection_pause_start(double start_time_sec) {
 
   phase_times()->record_cur_collection_start_sec(start_time_sec);
 
+#ifdef TERA_CARDS
+  _h2_task_ms = 0.0;
+  _h2_walk_ms = 0.0;
+  _h2_scan_ms = 0.0;
+  _h2_set_scan_ms = 0.0;
+  _h2_walked_cards = 0;
+  _h2_walk_scanned_cards = 0;
+  _h2_set_scanned_cards = 0;
+  _h2_set_entries = 0;
+  _h2_walk_ran = false;
+  _h2_full_walk = false;
+  _h2_predicted_ms = 0.0;
+#endif
+
   record_concurrent_refinement_stats();
 
   _collection_set->reset_bytes_used_before();
@@ -586,6 +606,13 @@ double G1Policy::other_time_ms(double pause_time_ms) const {
 }
 
 double G1Policy::constant_other_time_ms(double pause_time_ms) const {
+#ifdef TERA_CARDS
+  // The H2 card scan runs outside the timed phases. With the pause-time
+  // model it is predicted on its own, so it is not "other" time.
+  if (EnableTeraHeap && TeraH2ScanPauseModel) {
+    return MAX2(other_time_ms(pause_time_ms) - phase_times()->total_rebuild_freelist_time_ms() - _h2_task_ms, 0.0);
+  }
+#endif
   return other_time_ms(pause_time_ms) - phase_times()->total_rebuild_freelist_time_ms();
 }
 
@@ -871,6 +898,12 @@ void G1Policy::record_collection_pause_end(double pause_time_ms, bool concurrent
     }
   }
 
+#ifdef TERA_CARDS
+  if (h2_scan_measured()) {
+    report_h2_card_scan(G1GCPauseTypeHelper::is_young_only_pause(this_pause), update_stats);
+  }
+#endif
+
   assert(!(G1GCPauseTypeHelper::is_concurrent_start_pause(this_pause) && collector_state()->mark_or_rebuild_in_progress()),
          "If the last pause has been concurrent start, we should not have been in the marking window");
   if (G1GCPauseTypeHelper::is_concurrent_start_pause(this_pause)) {
@@ -992,11 +1025,18 @@ void G1Policy::print_phases() {
 double G1Policy::predict_base_elapsed_time_ms(size_t pending_cards,
                                               size_t rs_length) const {
   size_t effective_scanned_cards = _analytics->predict_scan_card_num(rs_length, collector_state()->in_young_only_phase());
+  double h2_time_ms = 0.0;
+#ifdef TERA_CARDS
+  if (EnableTeraHeap && TeraH2ScanPauseModel) {
+    h2_time_ms = predict_h2_base_time_ms();
+  }
+#endif
   return
     _analytics->predict_card_merge_time_ms(pending_cards + rs_length, collector_state()->in_young_only_phase()) +
     _analytics->predict_card_scan_time_ms(effective_scanned_cards, collector_state()->in_young_only_phase()) +
     _analytics->predict_constant_other_time_ms() +
-    predict_survivor_regions_evac_time();
+    predict_survivor_regions_evac_time() +
+    h2_time_ms;
 }
 
 double G1Policy::predict_base_elapsed_time_ms(size_t pending_cards) const {
@@ -1088,8 +1128,140 @@ double G1Policy::predict_region_non_copy_time_ms(HeapRegion* hr,
   } else {
     region_elapsed_time_ms += _analytics->predict_non_young_other_time_ms(1);
   }
+
+#ifdef TERA_CARDS
+  // The old H2 cards of the region's back-reference set, scanned by the
+  // mixed GC that collects it
+  if (EnableTeraHeap && TeraH2ScanPauseModel && !for_young_gc) {
+    region_elapsed_time_ms += predict_region_h2_scan_time_ms(hr);
+  }
+#endif
   return region_elapsed_time_ms;
 }
+
+#ifdef TERA_CARDS
+size_t G1Policy::h2_used_cards() const {
+  TeraHeap* const th = Universe::teraHeap();
+  if (th->h2_is_empty()) {
+    return 0;
+  }
+  return pointer_delta(th->h2_top_addr(), th->h2_start_addr(), 1) >> TERA_CARD_SIZE;
+}
+
+size_t G1Policy::h2_full_walk_cards() const {
+  return _analytics->predict_h2_walk_scanned_cards(false /* for_young_gc */, true /* full_walk */,
+                                                   G1TeraBackRefs::last_root_scan_cards());
+}
+
+double G1Policy::predict_h2_base_time_ms() const {
+  const size_t used_cards = h2_used_cards();
+  if (used_cards == 0) {
+    return 0.0;
+  }
+  const bool for_young_gc = collector_state()->in_young_only_phase();
+  // A mixed GC without the set scan walks every old card
+  const bool full_walk = !for_young_gc && !(TeraBackRefRemSetScan && G1TeraBackRefs::is_complete());
+  const size_t scanned = _analytics->predict_h2_walk_scanned_cards(for_young_gc, full_walk, h2_full_walk_cards());
+  return _analytics->predict_h2_walk_time_ms(used_cards) + _analytics->predict_h2_scan_time_ms(scanned);
+}
+
+double G1Policy::predict_region_h2_scan_time_ms(HeapRegion* hr) const {
+  if (!EnableTeraHeap || !TeraH2ScanPauseModel || !TeraBackRefRemSetScan ||
+      !G1TeraBackRefs::is_complete() || !hr->is_old()) {
+    return 0.0;
+  }
+  // A set of the form All makes the pause walk every old card
+  const size_t cards = G1TeraBackRefs::set_card_count(hr->hrm_index(), h2_full_walk_cards());
+  return cards == 0 ? 0.0 : _analytics->predict_h2_set_scan_time_ms(cards);
+}
+
+class G1H2PredictCSetClosure : public HeapRegionClosure {
+  const G1Policy* const _policy;
+  double _ms;
+public:
+  G1H2PredictCSetClosure(const G1Policy* policy) : _policy(policy), _ms(0.0) { }
+  bool do_heap_region(HeapRegion* hr) {
+    _ms += _policy->predict_region_h2_scan_time_ms(hr);
+    return false;
+  }
+  double ms() const { return _ms; }
+};
+
+void G1Policy::record_h2_scan_prediction() {
+  // What the model predicts, also with the model off (to compare)
+  _h2_predicted_ms = 0.0;
+  const size_t used_cards = h2_used_cards();
+  if (used_cards > 0) {
+    const bool for_young_gc = collector_state()->in_young_only_phase();
+    const bool full_walk = !for_young_gc && !G1TeraBackRefScan::is_active();
+    const size_t scanned = _analytics->predict_h2_walk_scanned_cards(for_young_gc, full_walk, h2_full_walk_cards());
+    _h2_predicted_ms = _analytics->predict_h2_walk_time_ms(used_cards) + _analytics->predict_h2_scan_time_ms(scanned);
+  }
+  if (G1TeraBackRefScan::is_active()) {
+    G1H2PredictCSetClosure cl(this);
+    _collection_set->iterate(&cl);
+    _h2_predicted_ms += cl.ms();
+  }
+}
+
+void G1Policy::record_h2_walk(double task_ms, uint workers, double sum_walk_ms, double sum_scan_ms,
+                              size_t walked_cards, size_t scanned_cards, bool full_walk) {
+  const double n = MAX2(workers, 1u);
+  _h2_task_ms += task_ms;
+  _h2_walk_ms += sum_walk_ms / n;
+  _h2_scan_ms += sum_scan_ms / n;
+  _h2_walked_cards += walked_cards;
+  _h2_walk_scanned_cards += scanned_cards;
+  _h2_walk_ran = true;
+  _h2_full_walk = full_walk;
+}
+
+void G1Policy::record_h2_set_scan(double task_ms, uint workers, double sum_scan_ms, size_t scanned_cards,
+                                  size_t set_entries) {
+  const double n = MAX2(workers, 1u);
+  _h2_task_ms += task_ms;
+  _h2_set_scan_ms += sum_scan_ms / n;
+  _h2_set_scanned_cards += scanned_cards;
+  _h2_set_entries += set_entries;
+}
+
+void G1Policy::report_h2_card_scan(bool for_young_gc, bool update_stats) {
+  // As for G1's own card scan: skip samples too small to be dominated by
+  // the cost per card
+  const size_t min_walked_cards = 1024;
+  const size_t min_scanned_cards = 10;
+
+  if (update_stats && _h2_walk_ran) {
+    if (_h2_walked_cards >= min_walked_cards) {
+      _analytics->report_h2_walk_cost_per_card_ms(_h2_walk_ms / _h2_walked_cards);
+    }
+    if (_h2_walk_scanned_cards >= min_scanned_cards) {
+      _analytics->report_h2_scan_cost_per_card_ms(_h2_scan_ms / _h2_walk_scanned_cards);
+    }
+    // A concurrent-start pause that walks the old cards (no
+    // TeraConcurrentH2RootScan) is young-only, but its count belongs to
+    // the full walks
+    _analytics->report_h2_walk_scanned_cards((double) _h2_walk_scanned_cards, for_young_gc, _h2_full_walk);
+  }
+  // Per set entry, the unit of the per-region prediction: a card shared
+  // by several sets is scanned once but predicted once per set
+  if (update_stats && _h2_set_scanned_cards >= min_scanned_cards && _h2_set_entries > 0) {
+    _analytics->report_h2_set_scan_cost_per_entry_ms(_h2_set_scan_ms / _h2_set_entries);
+  }
+
+  if (TeraHeapStatistics && _h2_walk_ran) {
+    thlog_or_tty->print_cr("[SHRS][MODEL] | PAUSE = %s | FULL_WALK = %s | WALKED_CARDS = " SIZE_FORMAT
+                           " | WALK_SCANNED_CARDS = " SIZE_FORMAT " | SET_SCANNED_CARDS = " SIZE_FORMAT
+                           " | SET_ENTRIES = " SIZE_FORMAT
+                           " | WALK_MS = %.3f | SCAN_MS = %.3f | SET_SCAN_MS = %.3f"
+                           " | MEASURED_MS = %.3f | PREDICTED_MS = %.3f | MODEL = %s",
+                           for_young_gc ? "young" : "mixed", _h2_full_walk ? "true" : "false",
+                           _h2_walked_cards, _h2_walk_scanned_cards, _h2_set_scanned_cards, _h2_set_entries,
+                           _h2_walk_ms, _h2_scan_ms, _h2_set_scan_ms, _h2_task_ms, _h2_predicted_ms,
+                           TeraH2ScanPauseModel ? "on" : "off");
+  }
+}
+#endif
 
 double G1Policy::predict_region_total_time_ms(HeapRegion* hr, bool for_young_gc, bool h2_conservative) const {
   return predict_region_non_copy_time_ms(hr, for_young_gc) + predict_region_copy_time_ms(hr, h2_conservative);

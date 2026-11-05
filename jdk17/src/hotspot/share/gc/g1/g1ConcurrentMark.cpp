@@ -73,6 +73,7 @@
 #include "utilities/align.hpp"
 #include "utilities/formatBuffer.hpp"
 #include "utilities/growableArray.hpp"
+#include "gc/g1/g1TeraH2RootScan.hpp"
 
 bool G1CMBitMapClosure::do_addr(HeapWord* const addr) {
   assert(addr < _cm->finger(), "invariant");
@@ -921,6 +922,18 @@ void G1ConcurrentMark::scan_root_regions() {
     root_regions()->scan_finished();
   }
 }
+
+#ifdef TERA_CARDS
+void G1ConcurrentMark::scan_h2_roots() {
+  if (has_aborted()) {
+    return;
+  }
+  _num_concurrent_workers = MAX2(1U, calc_active_marking_workers());
+  assert(_num_concurrent_workers <= _max_concurrent_workers,
+         "Maximum number of marking threads exceeded");
+  G1TeraH2RootScan::scan(this, _concurrent_workers, _num_concurrent_workers);
+}
+#endif
 
 void G1ConcurrentMark::concurrent_cycle_start() {
   _gc_timer_cm->register_gc_start();

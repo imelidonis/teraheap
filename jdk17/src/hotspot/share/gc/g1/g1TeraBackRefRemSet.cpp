@@ -29,6 +29,7 @@ char*                    G1TeraBackRefs::_h2_start    = NULL;
 size_t                   G1TeraBackRefs::_used_chunks = 0;
 bool                     G1TeraBackRefs::_valid       = false;
 bool                     G1TeraBackRefs::_rebuild     = false;
+bool                     G1TeraBackRefs::_complete    = false;
 uint8_t**                G1TeraBackRefs::_run_states  = NULL;
 size_t*                  G1TeraBackRefs::_run_caps    = NULL;
 
@@ -245,6 +246,7 @@ void G1TeraBackRefs::initialize(uint max_regions, uint max_workers) {
   _used_chunks = 0;
   _valid = false;
   _rebuild = false;
+  _complete = false;
   _enabled = true;
 }
 
@@ -297,6 +299,9 @@ void G1TeraBackRefs::begin_pause(bool concurrent_start, bool mixed) {
     clear_all();
     _valid = true;
     _rebuild = true;
+    // With the concurrent H2 root scan, the old cards are recorded after
+    // this pause
+    _complete = !TeraConcurrentH2RootScan;
   } else {
     _rebuild = false;
   }
@@ -310,6 +315,7 @@ void G1TeraBackRefs::invalidate() {
   }
   _valid = false;
   _rebuild = false;
+  _complete = false;
 }
 
 //------------------------------------------------------------------------
@@ -393,6 +399,23 @@ size_t G1TeraBackRefs::merge_regions(uint r0, uint r1, int* pos, GrowableArrayCH
     set_for(r)->add(a, (uint) k);
     merged++;
   }
+}
+
+bool G1TeraBackRefs::add_concurrent(uint region, uint32_t* a, size_t n) {
+  assert(_valid, "only while the sets are valid");
+  assert(region < _num_regions, "region out of range: %u", region);
+  // The sets are only for old regions
+  if (n == 0 || !G1CollectedHeap::heap()->region_at(region)->is_old()) {
+    return false;
+  }
+  size_t k = 1;
+  for (size_t i = 1; i < n; i++) {
+    if (a[i] != a[k - 1]) {
+      a[k++] = a[i];
+    }
+  }
+  set_for(region)->add(a, (uint) k);
+  return true;
 }
 
 class G1TeraBackRefSortTask : public AbstractGangTask {
@@ -826,6 +849,11 @@ void G1TeraBackRefScan::begin_pause(G1CollectionSet* cset, bool mixed) {
   }
   if (!G1TeraBackRefs::is_recording()) {
     _mode = "FALLBACK_NOT_VALID";
+    return;
+  }
+  if (!G1TeraBackRefs::is_complete()) {
+    // The concurrent H2 root scan did not finish: no mixed GC is expected
+    _mode = "FALLBACK_INCOMPLETE";
     return;
   }
   if (Universe::teraHeap()->h2_is_empty()) {

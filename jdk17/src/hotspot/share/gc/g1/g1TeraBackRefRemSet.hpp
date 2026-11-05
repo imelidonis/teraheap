@@ -96,7 +96,10 @@ public:
 // from a concurrent-start pause until a Full GC. While they are not valid,
 // nothing is recorded. What a pause records:
 //  - concurrent-start pause: the sets are emptied, then every slot the H2
-//    card scan finds (this pause scans every non-clean card)
+//    card scan finds (this pause scans every non-clean card). With
+//    TeraConcurrentH2RootScan it skips the old cards: the concurrent H2
+//    root scan (g1TeraH2RootScan.hpp) records their slots during marking,
+//    and the sets are complete only after it (is_complete())
 //  - other pauses: a slot the card scan finds only if its card was dirty
 //    before the scan, or, for an object that is not an array, if the card
 //    of its header was. The interpreter, C1 and C2 mark the card of the
@@ -130,6 +133,10 @@ private:
   static size_t                 _used_chunks;
   static bool                   _valid;
   static bool                   _rebuild;   // this pause records every slot
+  // Valid and holding every slot: set at the concurrent-start pause, or,
+  // with TeraConcurrentH2RootScan, when the concurrent H2 root scan has
+  // added its slots
+  static bool                   _complete;
 
   // Per worker: a copy of the cards of the run being scanned, as they
   // were before the scan (see H2ToH1Closure::begin_run())
@@ -187,6 +194,22 @@ public:
   static bool is_recording() { return _valid; }
   // This pause records every slot the card scan finds
   static bool is_rebuilding() { return _rebuild; }
+  // The sets hold every slot (mixed GCs may scan them, the verifier may
+  // check them). From the concurrent-start pause until the concurrent H2
+  // root scan is done, the sets are valid (recorded into) but not complete
+  static bool is_complete() { return _complete; }
+  // The concurrent H2 root scan has added its slots. Called in the
+  // suspendible thread set, when marking was not aborted
+  static void set_complete() {
+    assert(_valid, "only while the sets are valid");
+    _complete = true;
+  }
+
+  // Concurrent H2 root scan: add n sorted card indices (duplicates
+  // allowed, a[] is changed) to the set of 'region', if it is old. The
+  // caller is in the suspendible thread set and is the only thread that
+  // adds outside of pauses. Returns true if added
+  static bool add_concurrent(uint region, uint32_t* a, size_t n);
 
   // At the start of each young and mixed pause
   static void begin_pause(bool concurrent_start, bool mixed);

@@ -183,6 +183,16 @@ bool G1ConcurrentMarkThread::phase_scan_root_regions() {
   return _cm->has_aborted();
 }
 
+#ifdef TERA_CARDS
+bool G1ConcurrentMarkThread::phase_scan_h2_roots() {
+  if (EnableTeraHeap && TeraConcurrentH2RootScan) {
+    G1ConcPhaseTimer p(_cm, "Concurrent Scan H2 Roots");
+    _cm->scan_h2_roots();
+  }
+  return _cm->has_aborted();
+}
+#endif
+
 bool G1ConcurrentMarkThread::phase_mark_loop() {
   Ticks mark_start = Ticks::now();
   log_info(gc, marking)("Concurrent Mark");
@@ -299,6 +309,14 @@ void G1ConcurrentMarkThread::concurrent_mark_cycle_do() {
 
   // Phase 2: Scan root regions.
   if (phase_scan_root_regions()) return;
+
+#ifdef TERA_CARDS
+  // Phase 2b: Scan the old H2 cards for marking roots
+  // (TeraConcurrentH2RootScan). Before the mark loop, whose bitmap scan
+  // starts at the bottom of the heap, so every object marked here is
+  // traced.
+  if (phase_scan_h2_roots()) return;
+#endif
 
   // Phase 3: Actual mark loop.
   if (phase_mark_loop()) return;

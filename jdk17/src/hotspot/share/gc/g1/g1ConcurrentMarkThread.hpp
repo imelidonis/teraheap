@@ -60,6 +60,9 @@ class G1ConcurrentMarkThread: public ConcurrentGCThread {
   // scanning the root regions because of a potential deadlock otherwise.
   void phase_clear_cld_claimed_marks();
   bool phase_scan_root_regions();
+#ifdef TERA_CARDS
+  bool phase_scan_h2_roots();
+#endif
 
   bool phase_mark_loop();
   bool subphase_mark_from_roots();

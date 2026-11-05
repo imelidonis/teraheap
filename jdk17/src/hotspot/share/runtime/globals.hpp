@@ -1054,6 +1054,18 @@ const intx ObjectAlignmentInBytes = 8;
           "of the old regions they collect, instead of every old H2 card. " \
           "Needs TeraBackRefRemSet")                                        \
                                                                             \
+  product(bool, TeraConcurrentH2RootScan, false,                            \
+          "Scan the old H2 cards during concurrent marking, before the "    \
+          "mark loop, instead of in the concurrent-start pause: mark and "  \
+          "label the old objects they point to, group the H2 regions, and " \
+          "with TeraBackRefRemSet fill the back-reference sets")            \
+                                                                            \
+  product(uintx, TeraConcurrentH2RootScanBufferEntries, 131072,             \
+          "A marking worker of the concurrent H2 root scan adds its "       \
+          "recorded back references (8 bytes each) to the back-reference "  \
+          "sets when its buffer holds this many")                           \
+          range(1024, max_juint)                                            \
+                                                                            \
   product(uintx, TeraHeapSize, 0,                                           \
           "(depricated?)Initial TeraHeap total size(in bytes)")             \
                                                                             \

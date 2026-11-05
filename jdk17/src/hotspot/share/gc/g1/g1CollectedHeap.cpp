@@ -147,11 +147,15 @@ public:
 
     H2ToH1Closure cl(_g1h, pss, worker_id);
 
-    // A mixed GC that scans the back-reference sets walks only the dirty
-    // and young cards; ScanH2BackRefSetsTask then scans the listed old cards
-    _g1h->th_card_table()->h2_scavenge_contents_parallel(&cl, worker_id, _num_workers,
-                                                         _g1h->collector_state()->th_should_scan_old_cards() &&
-                                                         !G1TeraBackRefScan::is_active());
+    // Only the dirty and young cards:
+    //  - a mixed GC that scans the back-reference sets: ScanH2BackRefSetsTask
+    //    then scans the listed old cards
+    //  - a concurrent-start pause with TeraConcurrentH2RootScan: the
+    //    concurrent H2 root scan visits the old cards during marking
+    const bool scan_old = _g1h->collector_state()->th_should_scan_old_cards() &&
+                          !G1TeraBackRefScan::is_active() &&
+                          !(TeraConcurrentH2RootScan && _g1h->collector_state()->in_concurrent_start_gc());
+    _g1h->th_card_table()->h2_scavenge_contents_parallel(&cl, worker_id, _num_workers, scan_old);
   }
 };
 
@@ -3373,7 +3377,8 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
           // now) and the H2 top is up to date
           if (G1TeraBackRefs::is_recording()) {
             G1TeraBackRefs::merge_buffers(workers());
-            if (VerifyTeraBackRefRemSet) {
+            // Not while the concurrent H2 root scan has old cards to add
+            if (VerifyTeraBackRefRemSet && G1TeraBackRefs::is_complete()) {
               G1TeraBackRefs::verify();
             }
           }

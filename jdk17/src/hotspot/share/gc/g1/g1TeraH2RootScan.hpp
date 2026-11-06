@@ -31,6 +31,11 @@ class WorkGang;
 // young pauses do not mark. On each card, only the slots located on it
 // are visited: a card is tagged old or young by the card of the slot.
 //
+// With TeraBackRefRootScan and complete back-reference sets, only the
+// cards the concurrent-start pause listed are visited: the old cards of
+// the sets (G1TeraBackRefScan::list_roots()), the only old cards that
+// point into old regions. The pause scanned the dirty and young ones.
+//
 // Old objects do not move during marking (no mixed GC), so a slot value
 // stays valid until the card is done. Workers are in the suspendible
 // thread set and yield only between cards. A slot the mutator overwrites

@@ -171,8 +171,9 @@ public:
     H2ToH1Closure cl(_g1h, pss, worker_id);
 
     // Only the dirty and young cards:
-    //  - a mixed GC that scans the back-reference sets: ScanH2BackRefSetsTask
-    //    then scans the listed old cards
+    //  - a mixed GC that scans the back-reference sets, or a concurrent-start
+    //    pause that scans their cards as roots (TeraBackRefRootScan):
+    //    ScanH2BackRefSetsTask then scans the listed old cards
     //  - a concurrent-start pause with TeraConcurrentH2RootScan: the
     //    concurrent H2 root scan visits the old cards during marking
     const bool scan_old = _g1h->collector_state()->th_should_scan_old_cards() &&
@@ -1891,6 +1892,10 @@ jint G1CollectedHeap::initialize() {
   if (EnableTeraHeap && TeraBackRefRemSet) {
     G1TeraBackRefs::initialize(max_reserved_regions(), ParallelGCThreads);
   }
+  if (TeraBackRefRootScan && !(EnableTeraHeap && TeraBackRefRemSet)) {
+    warning("TeraBackRefRootScan needs -XX:+EnableTeraHeap and -XX:+TeraBackRefRemSet; turned off");
+    FLAG_SET_DEFAULT(TeraBackRefRootScan, false);
+  }
   if (TeraBackRefRemSetScan && !(EnableTeraHeap && TeraBackRefRemSet)) {
     warning("TeraBackRefRemSetScan needs -XX:+EnableTeraHeap and -XX:+TeraBackRefRemSet; turned off");
     FLAG_SET_DEFAULT(TeraBackRefRemSetScan, false);
@@ -3365,7 +3370,8 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
 #ifdef TERA_CARDS
         // H2 back-reference sets: does this mixed GC scan them, and which cards
         if (G1TeraBackRefs::is_enabled()) {
-          G1TeraBackRefScan::begin_pause(collection_set(), collector_state()->in_mixed_phase());
+          G1TeraBackRefScan::begin_pause(collection_set(), collector_state()->in_mixed_phase(),
+                                         collector_state()->in_concurrent_start_gc());
         }
 
         // H2 back-reference set statistics: the old regions this mixed GC
@@ -3401,6 +3407,13 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
                                            scan_sets.stats().scan_ms(), scan_sets.stats().scanned_cards,
                                            G1TeraBackRefScan::listed_entries());
             }
+          }
+
+          // Root scan: the regions whose set is All were not scanned for.
+          // Mark their objects instead (the next TAMS are set, and no
+          // worker marks now)
+          if (G1TeraBackRefs::is_enabled() && G1TeraBackRefScan::has_roots()) {
+            G1TeraBackRefScan::mark_all_form_regions();
           }
 
           if (TeraHeapStatistics)

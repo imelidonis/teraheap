@@ -1054,6 +1054,14 @@ const intx ObjectAlignmentInBytes = 8;
           "of the old regions they collect, instead of every old H2 card. " \
           "Needs TeraBackRefRemSet")                                        \
                                                                             \
+  product(bool, TeraBackRefRootScan, false,                                 \
+          "The concurrent-start pause (or, with TeraConcurrentH2RootScan, " \
+          "the concurrent H2 root scan) scans only the old H2 cards in "    \
+          "the back-reference sets, instead of every old H2 card, when "    \
+          "the sets are complete. Regions whose set is of the form All "    \
+          "are not scanned for: their objects that the last marking "       \
+          "found live are marked. Needs TeraBackRefRemSet")                 \
+                                                                            \
   product(bool, TeraH2ScanPauseModel, false,                                \
           "G1 learns the cost of the H2 card scan and predicts it: per "    \
           "pause (walk of the H2 card table and the cards it scans) and, "  \

@@ -99,7 +99,10 @@ public:
 //    card scan finds (this pause scans every non-clean card). With
 //    TeraConcurrentH2RootScan it skips the old cards: the concurrent H2
 //    root scan (g1TeraH2RootScan.hpp) records their slots during marking,
-//    and the sets are complete only after it (is_complete())
+//    and the sets are complete only after it (is_complete()). With
+//    TeraBackRefRootScan and complete sets, only the old cards of the sets
+//    are scanned for (G1TeraBackRefScan::list_roots()), and the sets of
+//    the form All are kept
 //  - other pauses: a slot the card scan finds only if its card was dirty
 //    before the scan, or, for an object that is not an array, if the card
 //    of its header was. The interpreter, C1 and C2 mark the card of the
@@ -266,9 +269,10 @@ public:
   }
   static G1TeraBackRefCardSet* set_for(uint region);
 
-  // Empty the set of one region, or of all regions
+  // Empty the set of one region, or of all regions (but, with
+  // keep_all_form, the sets of the form All)
   static void clear_region(uint region);
-  static void clear_all();
+  static void clear_all(bool keep_all_form = false);
 
   // Record that H2 card 'card' may hold a reference into old region
   // 'region'. Called by GC worker 'worker_id' during a pause.
@@ -304,9 +308,24 @@ public:
 // cards already scanned in the pause. A pause falls back to the full
 // old-card walk when the sets are not valid, or when a region of the
 // collection set (or an optional one) has a set of the form All.
+//
+// Root scan (TeraBackRefRootScan): when the sets are complete, the
+// concurrent-start pause lists the old cards of every set before it
+// empties them. Every H2 slot that points into an old region is then on
+// a listed card, a dirty or young card (the pause walk scans those), or
+// in an object this pause moves (recorded as it moves). The listed cards
+// are scanned instead of every old card: by this pause after the walk,
+// as a mixed GC scans its sets, or by the concurrent H2 root scan. They
+// give the marking roots, and the slots that rebuild the sets, so stale
+// entries go away as with a full walk. A set of the form All tells
+// nothing about its cards: its region is not scanned for, and keeps its
+// set. Instead the objects of the region that the last marking found
+// live (the objects G1 keeps up to date) are marked in this pause.
 class G1TeraBackRefScan : AllStatic {
+public:
   typedef GrowableArrayCHeap<uint32_t, mtGC> CardList;
 
+private:
   static bool          _active;    // this pause scans the sets
   static CardList*     _todo;      // cards of the current phase, sorted
   static CardList*     _done;      // cards scanned in earlier phases, sorted
@@ -314,6 +333,14 @@ class G1TeraBackRefScan : AllStatic {
   static HeapWord*     _h2_top;    // H2 top at the start of the pause
   static uint          _cset_listed; // collection set entries already listed
   static size_t        _listed_entries; // summed set sizes of the regions the last list_cards listed
+
+  // Root scan (TeraBackRefRootScan)
+  static bool          _roots;        // this concurrent-start pause listed the cards of every set
+  static CardList*     _conc_roots;   // the list for the concurrent H2 root scan, or NULL
+  static GrowableArrayCHeap<uint, mtGC>* _all_regions;  // regions whose set is All
+  static size_t        _all_marked_objects;
+  static size_t        _all_marked_bytes;
+  static double        _all_mark_ms;
 
   // Statistics (TeraHeapStatistics)
   static const char*   _mode;
@@ -327,9 +354,28 @@ class G1TeraBackRefScan : AllStatic {
   // from entry _cset_listed on, minus the cards in _done
   static void list_cards(G1CollectionSet* cset);
 
+  static void sort_unique(CardList* list);
+  static void print_roots_stats();
+
 public:
+  // Root scan: in the concurrent-start pause, before the sets are emptied,
+  // when they are complete. Lists the old cards of every set (for this
+  // pause, or with TeraConcurrentH2RootScan for the concurrent H2 root
+  // scan) and the regions whose set is All
+  static void list_roots();
+  // This concurrent-start pause listed the roots
+  static bool has_roots() { return _roots; }
+  // Mark the objects of the regions whose set is All that the last
+  // marking found live. In the concurrent-start pause, after the next
+  // TAMS are set
+  static void mark_all_form_regions();
+  // For the concurrent H2 root scan: the listed cards, sorted and unique,
+  // or NULL if it must walk every card
+  static const CardList* concurrent_roots() { return _conc_roots; }
+  static void release_concurrent_roots();
+
   // After the collection set is chosen, in every young and mixed pause
-  static void begin_pause(G1CollectionSet* cset, bool mixed);
+  static void begin_pause(G1CollectionSet* cset, bool mixed, bool concurrent_start);
   static bool is_active() { return _active; }
 
   // Before an optional increment: list the cards of its regions. Returns

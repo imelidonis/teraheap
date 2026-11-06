@@ -26,6 +26,9 @@
 typedef GrowableArrayCHeap<uint64_t, mtGC> EntryBuffer;   // region << 32 | card
 typedef GrowableArrayCHeap<uint32_t, mtGC> CardBuffer;
 
+// Root scan: listed cards a worker claims at a time
+static const size_t roots_per_claim = 1024;
+
 // Statistics (TeraHeapStatistics)
 struct G1TeraH2RootScanStats {
   size_t cards;            // non-clean cards visited (always counted)
@@ -135,9 +138,12 @@ public:
 
 class G1TeraH2RootScanTask : public AbstractGangTask {
   G1ConcurrentMark* const      _cm;
-  CardTable::CardValue* const  _first;
-  const size_t                 _total;            // cards
-  const size_t                 _cards_per_claim;  // one H2 region
+  CardTable::CardValue* const  _first;            // card of the H2 start
+  // NULL: visit cards [0, _total). Else the cards to visit (root scan,
+  // TeraBackRefRootScan), sorted: _total of them
+  const uint32_t* const        _list;
+  const size_t                 _total;
+  const size_t                 _cards_per_claim;  // one H2 region, or a slice of the list
   HeapWord* const              _h2_top;
   const bool                   _record;
   volatile size_t              _next_claim;
@@ -212,10 +218,10 @@ class G1TeraH2RootScanTask : public AbstractGangTask {
   }
 
 public:
-  G1TeraH2RootScanTask(G1ConcurrentMark* cm, CardTable::CardValue* first, size_t total,
-                       size_t cards_per_claim, HeapWord* h2_top, bool record) :
+  G1TeraH2RootScanTask(G1ConcurrentMark* cm, CardTable::CardValue* first, const uint32_t* list,
+                       size_t total, size_t cards_per_claim, HeapWord* h2_top, bool record) :
     AbstractGangTask("TeraHeap Concurrent Scan H2 Roots"),
-    _cm(cm), _first(first), _total(total), _cards_per_claim(cards_per_claim),
+    _cm(cm), _first(first), _list(list), _total(total), _cards_per_claim(cards_per_claim),
     _h2_top(h2_top), _record(record), _next_claim(0) {
     memset(&_sum, 0, sizeof(_sum));
   }
@@ -253,7 +259,8 @@ public:
       }
       const size_t c1 = MIN2(c0 + _cards_per_claim, _total);
 
-      for (CardTable::CardValue* c = _first + c0; c < _first + c1; c++) {
+      for (size_t k = c0; k < c1; k++) {
+        CardTable::CardValue* const c = _first + (_list != NULL ? (size_t) _list[k] : k);
         // Between cards only: no pause runs while a card is visited
         if (SuspendibleThreadSet::should_yield() || _cm->has_aborted()) {
           if (yield_check(stats)) {
@@ -326,7 +333,8 @@ public:
       buf.clear_and_deallocate();
     }
 
-    // Always counted: the pause-time model's estimate of a full old-card walk
+    // Always counted: for a full walk, the pause-time model's estimate of
+    // the old cards it scans
     Atomic::add(&_sum.cards, cards_visited);
     if (stats != NULL) {
       local.cpu_ns = os::current_thread_cpu_time() - cpu_start;
@@ -364,29 +372,42 @@ void G1TeraH2RootScan::scan(G1ConcurrentMark* cm, WorkGang* workers, uint n_work
     CardTable::CardValue* const first = ct->byte_for(th->h2_start_addr());
     CardTable::CardValue* const last  = ct->byte_for(h2_top - 1) + 1;
 
-    G1TeraH2RootScanTask task(cm, first, pointer_delta(last, first, sizeof(CardTable::CardValue)),
-                              th->h2_stripe_cards(), h2_top, record);
-    workers->run_task(&task, n_workers);
-    stats = task.stats();
-    scanned = true;
-    if (!cm->has_aborted()) {
-      G1TeraBackRefs::set_last_root_scan_cards(stats.cards);
+    // Root scan: only the old cards of the sets, listed by the
+    // concurrent-start pause (the dirty and young ones were scanned there)
+    const G1TeraBackRefScan::CardList* const roots = G1TeraBackRefScan::concurrent_roots();
+    if (roots != NULL) {
+      G1TeraH2RootScanTask task(cm, first, roots->length() > 0 ? roots->adr_at(0) : NULL,
+                                (size_t) roots->length(), roots_per_claim, h2_top, record);
+      workers->run_task(&task, n_workers);
+      stats = task.stats();
+    } else {
+      G1TeraH2RootScanTask task(cm, first, NULL, pointer_delta(last, first, sizeof(CardTable::CardValue)),
+                                th->h2_stripe_cards(), h2_top, record);
+      workers->run_task(&task, n_workers);
+      stats = task.stats();
+      // The pause-time model's estimate of a full old-card walk
+      if (!cm->has_aborted()) {
+        G1TeraBackRefs::set_last_root_scan_cards(stats.cards);
+      }
     }
+    scanned = true;
   }
+  const bool listed = G1TeraBackRefScan::concurrent_roots() != NULL;
 
   // In the suspendible thread set, so no Full GC runs between the check
   // and the store
   bool complete = false;
-  if (record) {
+  {
     SuspendibleThreadSetJoiner sts_join;
-    if (!cm->has_aborted() && G1TeraBackRefs::is_recording()) {
+    if (record && !cm->has_aborted() && G1TeraBackRefs::is_recording()) {
       G1TeraBackRefs::set_complete();
       complete = true;
     }
+    G1TeraBackRefScan::release_concurrent_roots();
   }
 
   if (TeraHeapStatistics) {
-    thlog_or_tty->print_cr("[SHRS][CONC_SCAN] | ABORTED = %s | COMPLETE = %s | SCANNED = %s | WORKERS = %u"
+    thlog_or_tty->print_cr("[SHRS][CONC_SCAN] | ABORTED = %s | COMPLETE = %s | SCANNED = %s | LISTED = %s | WORKERS = %u"
                            " | CARDS = " SIZE_FORMAT " | CLEANED = " SIZE_FORMAT
                            " | OLD_SLOTS = " SIZE_FORMAT " | HUMONGOUS_SLOTS = " SIZE_FORMAT
                            " | H2_SLOTS = " SIZE_FORMAT " | LABELED = " SIZE_FORMAT " | MARKED = " SIZE_FORMAT
@@ -395,7 +416,7 @@ void G1TeraH2RootScan::scan(G1ConcurrentMark* cm, WorkGang* workers, uint n_work
                            " | YIELDS = " SIZE_FORMAT " | TIME_MS = %.3f | CPU_MS = %.3f"
                            " | FLUSH_MS = %.3f | WAIT_MS = %.3f",
                            cm->has_aborted() ? "true" : "false", complete ? "true" : "false",
-                           scanned ? "true" : "false", n_workers,
+                           scanned ? "true" : "false", listed ? "true" : "false", n_workers,
                            stats.cards, stats.cleaned, stats.old_slots, stats.humongous_slots,
                            stats.h2_slots, stats.labeled, stats.marked, stats.recorded,
                            stats.flushes, stats.added_regions,

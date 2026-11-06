@@ -660,13 +660,6 @@ void G1TeraBackRefs::print_stats() {
 
   size_t sparse_sets = 0, sparse_cards = 0, coarse_sets = 0, coarse_chunks = 0, all_sets = 0;
   size_t set_objects = 0, sparse_bytes = 0, coarse_bytes = 0;
-  // Stale entries: the state of each entry's card now. A clean card (or
-  // one above the H2 top) holds no H2 -> H1 reference; a young or dirty
-  // card is scanned by the walk of every pause
-  size_t st_old = 0, st_young = 0, st_dirty = 0, st_clean = 0, st_above_top = 0, st_clean_chunks = 0;
-  PSCardTable* const ct = G1CollectedHeap::heap()->th_card_table();
-  HeapWord* const h2_start = (HeapWord*) Universe::teraHeap()->h2_start_addr();
-  const uint32_t top_card = card_index((HeapWord*) Universe::teraHeap()->h2_top_addr()) + 1;
   for (uint r = 0; r < _num_regions; r++) {
     const G1TeraBackRefCardSet* const set = _sets[r];
     if (set == NULL) {
@@ -676,52 +669,8 @@ void G1TeraBackRefs::print_stats() {
     sparse_bytes += (size_t) set->sparse_capacity() * sizeof(uint32_t);
     coarse_bytes += set->chunk_words() * sizeof(uint64_t);
     switch (set->form()) {
-      case G1TeraBackRefCardSet::Sparse: {
-        sparse_sets++;
-        sparse_cards += set->sparse_length();
-        const uint32_t* const cards = set->sparse_cards();
-        for (uint k = 0; k < set->sparse_length(); k++) {
-          if (cards[k] >= top_card) {
-            st_above_top++;
-            continue;
-          }
-          const int v = *ct->byte_for(h2_start + ((size_t) cards[k] << (TERA_CARD_SIZE - LogHeapWordSize)));
-          if (PSCardTable::card_is_clean(v)) {
-            st_clean++;
-          } else if (PSCardTable::card_is_oldgen(v)) {
-            st_old++;
-          } else if (PSCardTable::card_is_newgen(v)) {
-            st_young++;
-          } else {
-            st_dirty++;
-          }
-        }
-        break;
-      }
-      case G1TeraBackRefCardSet::Coarse: {
-        coarse_sets++;
-        coarse_chunks += set->chunk_count();
-        // A chunk whose cards are all clean (or above the H2 top)
-        const size_t chunks = set->chunk_words() * BitsPerWord;
-        const uint32_t per_chunk = (uint32_t) 1 << G1TeraBackRefCardSet::chunk_card_shift;
-        for (size_t c = 0; c < chunks; c++) {
-          if (!set->chunk_is_set(c)) {
-            continue;
-          }
-          const uint32_t first = (uint32_t) (c << G1TeraBackRefCardSet::chunk_card_shift);
-          bool stale = true;
-          for (uint32_t k = first; k < first + per_chunk && k < top_card; k++) {
-            if (!PSCardTable::card_is_clean(*ct->byte_for(h2_start + ((size_t) k << (TERA_CARD_SIZE - LogHeapWordSize))))) {
-              stale = false;
-              break;
-            }
-          }
-          if (stale) {
-            st_clean_chunks++;
-          }
-        }
-        break;
-      }
+      case G1TeraBackRefCardSet::Sparse: sparse_sets++; sparse_cards += set->sparse_length(); break;
+      case G1TeraBackRefCardSet::Coarse: coarse_sets++; coarse_chunks += set->chunk_count(); break;
       case G1TeraBackRefCardSet::All:    all_sets++; break;
     }
   }
@@ -757,12 +706,6 @@ void G1TeraBackRefs::print_stats() {
                          " | PAUSE_PEAK_BYTES = " SIZE_FORMAT " | MAX_PAUSE_PEAK_BYTES = " SIZE_FORMAT,
                          tag, sparse_bytes, coarse_bytes, set_objects, index_bytes, buffer_bytes, _buffer_peak_bytes,
                          scratch_bytes, total_bytes, peak_bytes, _max_total_bytes);
-  thlog_or_tty->print_cr("[SHRS][STALE] | GC = %s | SPARSE_ENTRIES = " SIZE_FORMAT " | OLD = " SIZE_FORMAT
-                         " | YOUNG = " SIZE_FORMAT " | DIRTY = " SIZE_FORMAT " | CLEAN = " SIZE_FORMAT
-                         " | ABOVE_TOP = " SIZE_FORMAT " | STALE_BYTES = " SIZE_FORMAT
-                         " | COARSE_CHUNKS = " SIZE_FORMAT " | CLEAN_CHUNKS = " SIZE_FORMAT,
-                         tag, sparse_cards, st_old, st_young, st_dirty, st_clean, st_above_top,
-                         (st_clean + st_above_top) * sizeof(uint32_t), coarse_chunks, st_clean_chunks);
   thlog_or_tty->print_cr("[SHRS][CARDS] | GC = %s | DIRTY = " SIZE_FORMAT " | YOUNG = " SIZE_FORMAT " | OLD = " SIZE_FORMAT,
                          tag, dirty, young, old);
   if (_pause_kind == MixedPause) {

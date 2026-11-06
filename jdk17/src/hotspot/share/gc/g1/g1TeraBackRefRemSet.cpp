@@ -797,17 +797,17 @@ static bool sorted_contains(const GrowableArrayCHeap<uint32_t, mtGC>* list, uint
   return lo < list->length() && list->at(lo) == card;
 }
 
-// True if a region the closure visits has a set of the form All
+// True if a region the closure visits has a set of the form All. It
+// never stops the iteration: iterate_optional() does not allow it
 class G1TeraBackRefAllSetClosure : public HeapRegionClosure {
 public:
   bool _found;
   G1TeraBackRefAllSetClosure() : _found(false) { }
   bool do_heap_region(HeapRegion* hr) {
-    if (hr->is_old()) {
+    if (!_found && hr->is_old()) {
       const G1TeraBackRefCardSet* const set = G1TeraBackRefs::set_or_null(hr->hrm_index());
       if (set != NULL && set->form() == G1TeraBackRefCardSet::All) {
         _found = true;
-        return true;
       }
     }
     return false;

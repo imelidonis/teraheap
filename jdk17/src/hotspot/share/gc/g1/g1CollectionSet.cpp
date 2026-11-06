@@ -215,8 +215,11 @@ void G1CollectionSet::par_iterate(HeapRegionClosure* cl,
 void G1CollectionSet::iterate_optional(HeapRegionClosure* cl) const {
   assert_at_safepoint();
 
+  // The optional regions follow the regions already taken from the
+  // candidates (see finalize_old_part())
+  const uint first = _candidates->cur_idx();
   for (uint i = 0; i < _num_optional_regions; i++) {
-    HeapRegion* r = _candidates->at(i);
+    HeapRegion* r = _candidates->at(first + i);
     bool result = cl->do_heap_region(r);
     guarantee(!result, "Must not cancel iteration");
   }

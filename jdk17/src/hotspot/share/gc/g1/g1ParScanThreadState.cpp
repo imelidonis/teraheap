@@ -816,7 +816,7 @@ void G1ParScanThreadState::th_ref_update(T*p, oop obj, G1HeapRegionAttr region_a
     HeapRegion* const hr = _g1h->heap_region_containing(obj);
     if (hr->is_old() || hr->in_collection_set()) {
       G1TeraBackRefs::record(_worker_id, hr->hrm_index(), G1TeraBackRefs::card_index(p),
-                             G1TeraBackRefs::MovedTarget);
+                             G1TeraBackRefs::MovedTarget, p, obj);
     }
   }
 }

@@ -4,6 +4,7 @@
 #include "memory/allocation.hpp"
 #include "memory/padded.hpp"
 #include "memory/sharedDefines.h"
+#include "gc/g1/g1TeraTargets.hpp"
 #include "runtime/globals.hpp"
 #include "utilities/debug.hpp"
 #include "utilities/globalDefinitions.hpp"
@@ -93,8 +94,9 @@ public:
 // the end of the pause (merge_buffers()).
 //
 // The sets are valid (hold every H2 slot that points into an old region)
-// from a concurrent-start pause until a Full GC. While they are not valid,
-// nothing is recorded. What a pause records:
+// from a concurrent-start pause until a Full GC, and with
+// TeraH2TargetBitmap also from the start (H2 is empty then). While they
+// are not valid, nothing is recorded. What a pause records:
 //  - concurrent-start pause: the sets are emptied, then every slot the H2
 //    card scan finds (this pause scans every non-clean card). With
 //    TeraConcurrentH2RootScan it skips the old cards: the concurrent H2
@@ -102,7 +104,10 @@ public:
 //    and the sets are complete only after it (is_complete()). With
 //    TeraBackRefRootScan and complete sets, only the old cards of the sets
 //    are scanned for (G1TeraBackRefScan::list_roots()), and the sets of
-//    the form All are kept
+//    the form All are kept. With TeraH2TargetBitmap and complete sets,
+//    the sets are kept and the old cards are not scanned: the pause marks
+//    from the target bitmap (g1TeraTargets.hpp) and records as other
+//    pauses do
 //  - other pauses: a slot the card scan finds only if its card was dirty
 //    before the scan, or, for an object that is not an array, if the card
 //    of its header was. The interpreter, C1 and C2 mark the card of the
@@ -275,9 +280,15 @@ public:
   static void clear_all(bool keep_all_form = false);
 
   // Record that H2 card 'card' may hold a reference into old region
-  // 'region'. Called by GC worker 'worker_id' during a pause.
-  static void record(uint worker_id, uint region, uint32_t card, RecordKind kind) {
+  // 'region': slot 'slot', which points to 'target'. Called by GC worker
+  // 'worker_id' during a pause. With TeraH2TargetBitmap, also sets the
+  // target's bit
+  static void record(uint worker_id, uint region, uint32_t card, RecordKind kind,
+                     const void* slot, oop target) {
     assert(worker_id < _num_buffers, "worker id out of range: %u", worker_id);
+    if (G1TeraTargets::is_enabled()) {
+      G1TeraTargets::record(worker_id, slot, target, kind == MovedTarget);
+    }
     if (TeraHeapStatistics) {
       _stats[worker_id].recorded[kind]++;
     }

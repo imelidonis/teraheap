@@ -246,9 +246,11 @@ void G1TeraBackRefs::initialize(uint max_regions, uint max_workers) {
   }
 
   _used_chunks = 0;
-  _valid = false;
+  // With the target bitmap, the sets are complete from the start: H2 is
+  // empty, and every slot is recorded as it appears
+  _valid = TeraH2TargetBitmap;
   _rebuild = false;
-  _complete = false;
+  _complete = TeraH2TargetBitmap;
   _enabled = true;
 }
 
@@ -300,6 +302,16 @@ void G1TeraBackRefs::begin_pause(bool concurrent_start, bool mixed) {
     reset_stats();
   }
   if (concurrent_start) {
+    // Target bitmap: the sets are complete, so the bitmap holds every old
+    // object an H2 slot points to. The pause marks from it, and keeps the
+    // sets
+    const bool targets = G1TeraTargets::is_enabled() && _valid && _complete &&
+                         !Universe::teraHeap()->h2_is_empty();
+    G1TeraTargets::begin_concurrent_start(targets);
+    if (targets) {
+      _rebuild = false;
+      return;
+    }
     // Root scan: the sets are complete, so their old cards are the only
     // old cards that point into old regions. List them before emptying
     // the sets, and keep the sets of the form All (their regions are not
@@ -325,6 +337,9 @@ void G1TeraBackRefs::begin_pause(bool concurrent_start, bool mixed) {
 void G1TeraBackRefs::invalidate() {
   assert(_enabled, "only with TeraBackRefRemSet");
   clear_all();
+  if (G1TeraTargets::is_enabled()) {
+    G1TeraTargets::clear_all();
+  }
   for (uint b = 0; b < _num_buffers; b++) {
     _buffers[b]->clear_and_deallocate();
   }
@@ -1167,6 +1182,15 @@ class G1TeraBackRefVerifyClosure : public BasicOopIterateClosure {
       return;
     }
     _slots++;
+    // Target bitmap: the bit of the object's chunk
+    if (G1TeraTargets::is_enabled() && !G1TeraTargets::is_set(cast_from_oop<HeapWord*>(obj))) {
+      if (_errors < 10) {
+        thlog_or_tty->print_cr("[SHRS][VERIFY] ERROR: H2 slot " PTR_FORMAT " -> " PTR_FORMAT
+                               " in old region %u: the target bit is not set",
+                               p2i(p), p2i(obj), hr->hrm_index());
+      }
+      _errors++;
+    }
     const uint32_t card = G1TeraBackRefs::card_index(p);
     G1TeraBackRefCardSet* const set = G1TeraBackRefs::set_or_null(hr->hrm_index());
     if (set == NULL || !set->contains(card)) {

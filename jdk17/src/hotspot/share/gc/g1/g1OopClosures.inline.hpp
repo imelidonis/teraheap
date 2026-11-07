@@ -195,7 +195,7 @@ inline void ScanH2ObjClosure::do_oop_work(T* p) {
       HeapRegion* const hr = _g1h->heap_region_containing(obj);
       if (hr->is_old()) {
         G1TeraBackRefs::record(_par_scan_state->worker_id(), hr->hrm_index(), G1TeraBackRefs::card_index(p),
-                               G1TeraBackRefs::MovedObject);
+                               G1TeraBackRefs::MovedObject, p, obj);
       }
     }
 #endif
@@ -459,7 +459,8 @@ inline void H2ToH1Closure::do_oop_work(T* p) {
       HeapRegion* const hr = _g1h->heap_region_containing(obj);
       if (hr->is_old()) {
         G1TeraBackRefs::record(_worker_id, hr->hrm_index(), G1TeraBackRefs::card_index(p),
-                               G1TeraBackRefs::is_rebuilding() ? G1TeraBackRefs::Rebuild : G1TeraBackRefs::DirtyCard);
+                               G1TeraBackRefs::is_rebuilding() ? G1TeraBackRefs::Rebuild : G1TeraBackRefs::DirtyCard,
+                               p, obj);
       }
     }
 	

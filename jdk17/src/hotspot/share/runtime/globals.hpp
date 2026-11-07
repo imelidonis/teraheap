@@ -1075,6 +1075,13 @@ const intx ObjectAlignmentInBytes = 8;
           "cost in its GC efficiency, so regions with many H2 back "        \
           "references rank lower as mixed GC candidates")                   \
                                                                             \
+  product(bool, TeraH2TargetBitmap, false,                                  \
+          "Keep a bitmap of the old objects H2 slots point to, one bit "    \
+          "per 512 bytes of the heap. The concurrent-start pause marks "    \
+          "them from it instead of scanning the old H2 cards. Needs "       \
+          "TeraBackRefRemSet; turns off TeraBackRefRootScan and "           \
+          "TeraConcurrentH2RootScan")                                       \
+                                                                            \
   product(bool, TeraConcurrentH2RootScan, false,                            \
           "Scan the old H2 cards during concurrent marking, before the "    \
           "mark loop, instead of in the concurrent-start pause: mark and "  \

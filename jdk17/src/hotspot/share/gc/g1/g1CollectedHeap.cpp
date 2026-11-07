@@ -62,6 +62,7 @@
 #include "gc/g1/g1RootProcessor.hpp"
 #include "gc/g1/g1SATBMarkQueueSet.hpp"
 #include "gc/g1/g1TeraBackRefRemSet.hpp"
+#include "gc/g1/g1TeraTargets.hpp"
 #include "runtime/os.hpp"
 #include "runtime/timer.hpp"
 #include "gc/g1/g1ThreadLocalData.hpp"
@@ -176,8 +177,11 @@ public:
     //    ScanH2BackRefSetsTask then scans the listed old cards
     //  - a concurrent-start pause with TeraConcurrentH2RootScan: the
     //    concurrent H2 root scan visits the old cards during marking
+    //  - a concurrent-start pause that marks from the target bitmap
+    //    (TeraH2TargetBitmap)
     const bool scan_old = _g1h->collector_state()->th_should_scan_old_cards() &&
                           !G1TeraBackRefScan::is_active() &&
+                          !G1TeraTargets::marks_this_pause() &&
                           !(TeraConcurrentH2RootScan && _g1h->collector_state()->in_concurrent_start_gc());
     _scan_old = scan_old;   // the same in every worker
     if (!_measure) {
@@ -1888,9 +1892,26 @@ jint G1CollectedHeap::initialize() {
   _rem_set->initialize(max_reserved_regions());
 
 #ifdef TERA_CARDS
+  if (TeraH2TargetBitmap && !(EnableTeraHeap && TeraBackRefRemSet)) {
+    warning("TeraH2TargetBitmap needs -XX:+EnableTeraHeap and -XX:+TeraBackRefRemSet; turned off");
+    FLAG_SET_DEFAULT(TeraH2TargetBitmap, false);
+  }
+  // The target bitmap replaces the old-card scans of the concurrent start
+  if (TeraH2TargetBitmap && TeraBackRefRootScan) {
+    warning("TeraBackRefRootScan is not used with -XX:+TeraH2TargetBitmap; turned off");
+    FLAG_SET_DEFAULT(TeraBackRefRootScan, false);
+  }
+  if (TeraH2TargetBitmap && TeraConcurrentH2RootScan) {
+    warning("TeraConcurrentH2RootScan is not used with -XX:+TeraH2TargetBitmap; turned off");
+    FLAG_SET_DEFAULT(TeraConcurrentH2RootScan, false);
+  }
   // H2 back-reference sets: the region index and the worker buffers
   if (EnableTeraHeap && TeraBackRefRemSet) {
     G1TeraBackRefs::initialize(max_reserved_regions(), ParallelGCThreads);
+  }
+  // H2 target bitmap: one bit per 512 bytes of the reserved heap
+  if (TeraH2TargetBitmap) {
+    G1TeraTargets::initialize(reserved().start(), reserved().word_size(), ParallelGCThreads);
   }
   if (TeraBackRefRootScan && !(EnableTeraHeap && TeraBackRefRemSet)) {
     warning("TeraBackRefRootScan needs -XX:+EnableTeraHeap and -XX:+TeraBackRefRemSet; turned off");
@@ -3416,6 +3437,12 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
             G1TeraBackRefScan::mark_all_form_regions();
           }
 
+          // Target bitmap: mark the old objects H2 slots point to, instead
+          // of scanning the old cards
+          if (G1TeraTargets::marks_this_pause()) {
+            G1TeraTargets::mark(workers());
+          }
+
           if (TeraHeapStatistics)
             Universe::teraHeap()->get_tera_stats()->record_h2_scan_time( (task_time.seconds() * 1000.0) );
         }
@@ -3468,6 +3495,9 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
           }
           if (G1TeraBackRefs::is_enabled()) {
             G1TeraBackRefScan::end_pause();
+          }
+          if (G1TeraTargets::is_enabled()) {
+            G1TeraTargets::end_pause();
           }
 #endif
 
@@ -4331,9 +4361,13 @@ void G1CollectedHeap::free_region(HeapRegion* hr, FreeRegionList* free_list) {
   }
 
 #ifdef TERA_CARDS
-  // The H2 back-reference set of a freed region is empty
+  // The H2 back-reference set and the target bits of a freed region are
+  // empty
   if (G1TeraBackRefs::is_enabled()) {
     G1TeraBackRefs::clear_region(hr->hrm_index());
+  }
+  if (G1TeraTargets::is_enabled()) {
+    G1TeraTargets::clear_region(hr);
   }
 #endif
 

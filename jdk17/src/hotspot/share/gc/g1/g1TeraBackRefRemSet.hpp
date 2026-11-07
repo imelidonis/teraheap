@@ -86,6 +86,9 @@ public:
 
   // Empty the set and free its memory
   void clear();
+
+  // Make the set of the form All
+  void make_all() { to_all(); }
 };
 
 // The sets of all G1 regions, and the buffers the GC workers fill during
@@ -135,6 +138,9 @@ private:
   static bool                   _enabled;
   static uint                   _num_regions;
   static G1TeraBackRefCardSet** _sets;      // one per region, NULL until used
+  // Target bitmap rebuild (g1TeraTargets.hpp): the sets being rebuilt, one
+  // per region, or NULL when no rebuild runs. Pauses add to both
+  static G1TeraBackRefCardSet** _next_sets;
   static uint                   _num_buffers;
   static Buffer**               _buffers;   // one per GC worker
   static char*                  _h2_start;
@@ -215,10 +221,26 @@ public:
   }
 
   // Concurrent H2 root scan: add n sorted card indices (duplicates
-  // allowed, a[] is changed) to the set of 'region', if it is old. The
-  // caller is in the suspendible thread set and is the only thread that
-  // adds outside of pauses. Returns true if added
-  static bool add_concurrent(uint region, uint32_t* a, size_t n);
+  // allowed, a[] is changed) to the set of 'region', if it is old (with
+  // 'next', to the set the target bitmap rebuild fills). The caller is in
+  // the suspendible thread set and is the only thread that adds outside
+  // of pauses. Returns true if added
+  static bool add_concurrent(uint region, uint32_t* a, size_t n, bool next = false);
+
+  // Target bitmap rebuild, at safepoints. begin_next(): from now on the
+  // pauses add to the next sets too; the regions in 'all' start with a
+  // next set of the form All (their cards are not known). swap_next():
+  // the next sets replace the sets. drop_next(): the rebuild stopped
+  static bool has_next() { return _next_sets != NULL; }
+  static void begin_next(const GrowableArrayCHeap<uint, mtGC>* all);
+  static void swap_next();
+  static void drop_next();
+  // Every card of the sets below the H2 top (sorted, unique) into 'out',
+  // and the regions whose set is All into 'all'
+  static void list_all_cards(GrowableArrayCHeap<uint32_t, mtGC>* out, GrowableArrayCHeap<uint, mtGC>* all);
+  // Statistics: the summed set sizes (set_card_count, All counts 0), of
+  // the sets or of the next sets
+  static size_t total_entries(bool next);
 
   // At the start of each young and mixed pause
   static void begin_pause(bool concurrent_start, bool mixed);
@@ -365,10 +387,12 @@ private:
   // from entry _cset_listed on, minus the cards in _done
   static void list_cards(G1CollectionSet* cset);
 
-  static void sort_unique(CardList* list);
   static void print_roots_stats();
 
 public:
+  // Sort a card list and drop the duplicates
+  static void sort_unique(CardList* list);
+
   // Root scan: in the concurrent-start pause, before the sets are emptied,
   // when they are complete. Lists the old cards of every set (for this
   // pause, or with TeraConcurrentH2RootScan for the concurrent H2 root

@@ -1082,6 +1082,14 @@ const intx ObjectAlignmentInBytes = 8;
           "TeraBackRefRemSet; turns off TeraBackRefRootScan and "           \
           "TeraConcurrentH2RootScan")                                       \
                                                                             \
+  product(uintx, TeraH2TargetRebuildCycles, 8,                              \
+          "With TeraH2TargetBitmap, rebuild the target bitmap and the "     \
+          "back-reference sets concurrently every this many concurrent "    \
+          "starts, to drop stale bits and entries. 0: never")               \
+                                                                            \
+  product(uint, TeraH2TargetRebuildThreads, 0,                              \
+          "Threads of the target bitmap rebuild. 0: ConcGCThreads")         \
+                                                                            \
   product(bool, TeraConcurrentH2RootScan, false,                            \
           "Scan the old H2 cards during concurrent marking, before the "    \
           "mark loop, instead of in the concurrent-start pause: mark and "  \

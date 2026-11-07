@@ -24,6 +24,7 @@
 bool                     G1TeraBackRefs::_enabled     = false;
 uint                     G1TeraBackRefs::_num_regions = 0;
 G1TeraBackRefCardSet**   G1TeraBackRefs::_sets        = NULL;
+G1TeraBackRefCardSet**   G1TeraBackRefs::_next_sets   = NULL;
 uint                     G1TeraBackRefs::_num_buffers = 0;
 G1TeraBackRefs::Buffer** G1TeraBackRefs::_buffers     = NULL;
 char*                    G1TeraBackRefs::_h2_start    = NULL;
@@ -274,6 +275,102 @@ void G1TeraBackRefs::clear_region(uint region) {
     delete _sets[region];
     _sets[region] = NULL;
   }
+  if (_next_sets != NULL && _next_sets[region] != NULL) {
+    delete _next_sets[region];
+    _next_sets[region] = NULL;
+  }
+}
+
+void G1TeraBackRefs::begin_next(const GrowableArrayCHeap<uint, mtGC>* all) {
+  assert_at_safepoint();
+  assert(_next_sets == NULL, "a rebuild runs already");
+  _next_sets = NEW_C_HEAP_ARRAY(G1TeraBackRefCardSet*, _num_regions, mtGC);
+  for (uint i = 0; i < _num_regions; i++) {
+    _next_sets[i] = NULL;
+  }
+  for (int i = 0; i < all->length(); i++) {
+    G1TeraBackRefCardSet* const set = new G1TeraBackRefCardSet();
+    set->make_all();
+    _next_sets[all->at(i)] = set;
+  }
+}
+
+static void free_sets(G1TeraBackRefCardSet** sets, uint n) {
+  for (uint i = 0; i < n; i++) {
+    if (sets[i] != NULL) {
+      delete sets[i];
+    }
+  }
+  FREE_C_HEAP_ARRAY(G1TeraBackRefCardSet*, sets);
+}
+
+void G1TeraBackRefs::swap_next() {
+  assert_at_safepoint();
+  assert(_next_sets != NULL, "no rebuild");
+  free_sets(_sets, _num_regions);
+  _sets = _next_sets;
+  _next_sets = NULL;
+}
+
+void G1TeraBackRefs::drop_next() {
+  assert_at_safepoint();
+  if (_next_sets != NULL) {
+    free_sets(_next_sets, _num_regions);
+    _next_sets = NULL;
+  }
+}
+
+void G1TeraBackRefs::list_all_cards(GrowableArrayCHeap<uint32_t, mtGC>* out, GrowableArrayCHeap<uint, mtGC>* all) {
+  const uint32_t top_card = card_index((HeapWord*) Universe::teraHeap()->h2_top_addr()) + 1;
+  const uint32_t per_chunk = (uint32_t) 1 << G1TeraBackRefCardSet::chunk_card_shift;
+  G1CollectedHeap* const g1h = G1CollectedHeap::heap();
+  for (uint r = 0; r < _num_regions; r++) {
+    const G1TeraBackRefCardSet* const set = _sets[r];
+    if (set == NULL || !g1h->region_at(r)->is_old()) {
+      continue;
+    }
+    switch (set->form()) {
+      case G1TeraBackRefCardSet::Sparse: {
+        const uint32_t* const cards = set->sparse_cards();
+        for (uint k = 0; k < set->sparse_length() && cards[k] < top_card; k++) {
+          out->append(cards[k]);
+        }
+        break;
+      }
+      case G1TeraBackRefCardSet::Coarse: {
+        const size_t chunks = set->chunk_words() * BitsPerWord;
+        for (size_t c = 0; c < chunks; c++) {
+          if (set->chunk_is_set(c)) {
+            const uint32_t first = (uint32_t) (c << G1TeraBackRefCardSet::chunk_card_shift);
+            for (uint32_t k = first; k < first + per_chunk && k < top_card; k++) {
+              out->append(k);
+            }
+          }
+        }
+        break;
+      }
+      case G1TeraBackRefCardSet::All:
+        all->append(r);
+        break;
+    }
+  }
+  G1TeraBackRefScan::sort_unique(out);
+}
+
+size_t G1TeraBackRefs::total_entries(bool next) {
+  G1TeraBackRefCardSet** const sets = next ? _next_sets : _sets;
+  if (sets == NULL) {
+    return 0;
+  }
+  size_t n = 0;
+  for (uint r = 0; r < _num_regions; r++) {
+    const G1TeraBackRefCardSet* const set = sets[r];
+    if (set != NULL && set->form() != G1TeraBackRefCardSet::All) {
+      n += set->form() == G1TeraBackRefCardSet::Sparse ? set->sparse_length()
+                                                       : set->chunk_count() << G1TeraBackRefCardSet::chunk_card_shift;
+    }
+  }
+  return n;
 }
 
 void G1TeraBackRefs::clear_all(bool keep_all_form) {
@@ -297,6 +394,10 @@ uint8_t* G1TeraBackRefs::run_states(uint worker_id, size_t len) {
 
 void G1TeraBackRefs::begin_pause(bool concurrent_start, bool mixed) {
   assert(_enabled, "only with TeraBackRefRemSet");
+  // Target bitmap rebuild: swap in the next bitmap and sets when done
+  if (G1TeraTargets::is_enabled()) {
+    G1TeraTargets::begin_pause();
+  }
   _pause_kind = concurrent_start ? ConcurrentStartPause : (mixed ? MixedPause : YoungPause);
   if (TeraHeapStatistics) {
     reset_stats();
@@ -427,6 +528,13 @@ size_t G1TeraBackRefs::merge_regions(uint r0, uint r1, int* pos, GrowableArrayCH
       }
     }
     set_for(r)->add(a, (uint) k);
+    // Target bitmap rebuild: the next sets get what the pauses record
+    if (_next_sets != NULL) {
+      if (_next_sets[r] == NULL) {
+        _next_sets[r] = new G1TeraBackRefCardSet();
+      }
+      _next_sets[r]->add(a, (uint) k);
+    }
     merged++;
   }
 }
@@ -443,8 +551,9 @@ size_t G1TeraBackRefs::set_card_count(uint region, size_t all_cards) {
   }
 }
 
-bool G1TeraBackRefs::add_concurrent(uint region, uint32_t* a, size_t n) {
+bool G1TeraBackRefs::add_concurrent(uint region, uint32_t* a, size_t n, bool next) {
   assert(_valid, "only while the sets are valid");
+  assert(!next || _next_sets != NULL, "no rebuild");
   assert(region < _num_regions, "region out of range: %u", region);
   // The sets are only for old regions
   if (n == 0 || !G1CollectedHeap::heap()->region_at(region)->is_old()) {
@@ -456,7 +565,14 @@ bool G1TeraBackRefs::add_concurrent(uint region, uint32_t* a, size_t n) {
       a[k++] = a[i];
     }
   }
-  set_for(region)->add(a, (uint) k);
+  if (next) {
+    if (_next_sets[region] == NULL) {
+      _next_sets[region] = new G1TeraBackRefCardSet();
+    }
+    _next_sets[region]->add(a, (uint) k);
+  } else {
+    set_for(region)->add(a, (uint) k);
+  }
   return true;
 }
 
@@ -675,6 +791,18 @@ void G1TeraBackRefs::print_stats() {
 
   size_t sparse_sets = 0, sparse_cards = 0, coarse_sets = 0, coarse_chunks = 0, all_sets = 0;
   size_t set_objects = 0, sparse_bytes = 0, coarse_bytes = 0;
+  // The next sets of a target bitmap rebuild
+  size_t next_bytes = 0;
+  if (_next_sets != NULL) {
+    next_bytes = (size_t) _num_regions * sizeof(G1TeraBackRefCardSet*);
+    for (uint r = 0; r < _num_regions; r++) {
+      const G1TeraBackRefCardSet* const set = _next_sets[r];
+      if (set != NULL) {
+        next_bytes += sizeof(G1TeraBackRefCardSet) + (size_t) set->sparse_capacity() * sizeof(uint32_t) +
+                      set->chunk_words() * sizeof(uint64_t);
+      }
+    }
+  }
   for (uint r = 0; r < _num_regions; r++) {
     const G1TeraBackRefCardSet* const set = _sets[r];
     if (set == NULL) {
@@ -698,9 +826,11 @@ void G1TeraBackRefs::print_stats() {
   }
   const size_t index_bytes = (size_t) _num_regions * sizeof(G1TeraBackRefCardSet*);
   const size_t sets_bytes = set_objects * sizeof(G1TeraBackRefCardSet) + sparse_bytes + coarse_bytes;
-  const size_t total_bytes = index_bytes + sets_bytes + buffer_bytes + scratch_bytes;
+  const size_t bitmap_bytes = G1TeraTargets::is_enabled() ? G1TeraTargets::bitmap_bytes() : 0;
+  const size_t total_bytes = index_bytes + sets_bytes + buffer_bytes + scratch_bytes + next_bytes + bitmap_bytes;
   // During the pause the buffers were at their largest
-  const size_t peak_bytes = index_bytes + sets_bytes + MAX2(buffer_bytes, _buffer_peak_bytes) + scratch_bytes;
+  const size_t peak_bytes = index_bytes + sets_bytes + MAX2(buffer_bytes, _buffer_peak_bytes) + scratch_bytes +
+                            next_bytes + bitmap_bytes;
   _max_total_bytes = MAX2(_max_total_bytes, peak_bytes);
 
   const char* const tag = _pause_kind == MixedPause ? "MIXED" :
@@ -717,10 +847,11 @@ void G1TeraBackRefs::print_stats() {
   thlog_or_tty->print_cr("[SHRS][MEM] | GC = %s | SPARSE_BYTES = " SIZE_FORMAT " | COARSE_BYTES = " SIZE_FORMAT
                          " | SET_OBJECTS = " SIZE_FORMAT " | INDEX_BYTES = " SIZE_FORMAT
                          " | BUFFER_BYTES = " SIZE_FORMAT " | BUFFER_PEAK_BYTES = " SIZE_FORMAT
-                         " | SCRATCH_BYTES = " SIZE_FORMAT " | TOTAL_BYTES = " SIZE_FORMAT
+                         " | SCRATCH_BYTES = " SIZE_FORMAT " | NEXT_SET_BYTES = " SIZE_FORMAT
+                         " | TARGET_BITMAP_BYTES = " SIZE_FORMAT " | TOTAL_BYTES = " SIZE_FORMAT
                          " | PAUSE_PEAK_BYTES = " SIZE_FORMAT " | MAX_PAUSE_PEAK_BYTES = " SIZE_FORMAT,
                          tag, sparse_bytes, coarse_bytes, set_objects, index_bytes, buffer_bytes, _buffer_peak_bytes,
-                         scratch_bytes, total_bytes, peak_bytes, _max_total_bytes);
+                         scratch_bytes, next_bytes, bitmap_bytes, total_bytes, peak_bytes, _max_total_bytes);
   thlog_or_tty->print_cr("[SHRS][CARDS] | GC = %s | DIRTY = " SIZE_FORMAT " | YOUNG = " SIZE_FORMAT " | OLD = " SIZE_FORMAT,
                          tag, dirty, young, old);
   if (_pause_kind == MixedPause) {

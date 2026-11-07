@@ -10,6 +10,7 @@
 
 class HeapRegion;
 class WorkGang;
+class G1TeraTargetRebuildThread;
 
 #ifdef TERA_CARDS
 
@@ -37,8 +38,25 @@ public:
 // so the bitmap holds every target when the sets are complete. Recording
 // also labels the target for H2, as the concurrent-start card scan did,
 // since the bitmap does not know the slot. A region's bits are cleared
-// when it is freed; all bits are cleared when the sets are invalidated. A
-// bit is not cleared when the slot that set it changes.
+// when it is freed; all bits are cleared when the sets are invalidated.
+//
+// A bit is not cleared when the slot that set it changes, and a set keeps
+// a card after its references are gone. Every TeraH2TargetRebuildCycles
+// concurrent starts, a rebuild drops them:
+//  - at the end of the concurrent-start pause, the cards of every set are
+//    listed. A region whose set is All keeps it (its cards are not known)
+//    and its bits. From then on, every pause records into both the
+//    bitmaps and both the sets (current and next)
+//  - the rebuild threads (TeraH2TargetRebuildThreads, in the suspendible
+//    thread set, yielding between cards) scan the listed cards, set the
+//    next bits and add to the next sets. Marking does not wait for them
+//  - the first pause after the scan swaps current and next
+// Every slot is in the next sets and bitmap at the swap: it was on a
+// listed card and did not change (the scan found it), or the mutator wrote
+// it (its card is dirty: the next pause records it), or the GC wrote it
+// (recorded in that pause). A target that moves after its card was scanned
+// is recorded at its new address in that pause, and its old region is
+// freed, clearing its bits in both bitmaps.
 //
 // The bits of a region are whole words (a region is at least 1MB), so
 // regions freed in parallel do not share a word.
@@ -46,31 +64,55 @@ class G1TeraTargets : AllStatic {
 public:
   static const uint chunk_word_shift = 9 - LogHeapWordSize;   // 512 bytes
   static const size_t chunk_words = (size_t) 1 << chunk_word_shift;
+  typedef GrowableArrayCHeap<uint32_t, mtGC> CardList;
 
 private:
-  static bool         _enabled;
-  static CHeapBitMap* _bits;       // in _bits_holder
-  static G1TeraTargetBits* _bits_holder;
-  static HeapWord*    _heap_base;
+  static bool              _enabled;
+  static G1TeraTargetBits* _holders[2];
+  static CHeapBitMap*      _bits;        // current
+  static CHeapBitMap*      _next_bits;   // the rebuild's, NULL without rebuilds
+  static HeapWord*         _heap_base;
 
   // This concurrent-start pause marks from the bitmap
-  static bool         _mark_this_pause;
+  static bool              _mark_this_pause;
 
   // Per GC worker: slots whose target was copied in this pause, to label
   // the target at the end of the pause (another worker may still be
   // copying it when the slot is recorded)
   typedef GrowableArrayCHeap<void*, mtGC> SlotList;
-  static SlotList**   _to_label;
-  static uint         _num_workers;
+  static SlotList**        _to_label;
+  static uint              _num_workers;
+
+  // Rebuild. _dual: the pauses record into the next bitmap and sets too.
+  // _running: from the start until the swap, or until the threads stop
+  // after an abort. _done: the scan finished, swap at the next pause.
+  // _abort: a Full GC dropped the rebuild
+  static G1TeraTargetRebuildThread* _thread;
+  static WorkGang*         _gang;
+  static CardList*         _list;
+  static volatile bool     _dual;
+  static volatile bool     _running;
+  static volatile bool     _done;
+  static volatile bool     _abort;
+  static uint              _cycles;          // concurrent starts since the last rebuild began
+  static uint              _rebuild_cycles;  // concurrent starts during the rebuild
 
   // Statistics (TeraHeapStatistics)
-  static size_t       _marked_bits;
-  static size_t       _marked_objects;
-  static size_t       _marked_bytes;
-  static uint         _mark_workers;
-  static double       _mark_ms;
+  static size_t            _marked_bits;
+  static size_t            _marked_objects;
+  static size_t            _marked_bytes;
+  static uint              _mark_workers;
+  static double            _mark_ms;
 
   friend class G1TeraTargetMarkTask;
+  friend class G1TeraTargetRebuildTask;
+  friend class G1TeraTargetRebuildClosure;
+  friend class G1TeraTargetRebuildThread;
+
+  static void start_rebuild();
+  static void swap();
+  // The rebuild thread: scan the listed cards
+  static void run_rebuild();
 
 public:
   // At heap initialization, with TeraH2TargetBitmap
@@ -92,6 +134,9 @@ public:
     if (!_bits->at(i)) {
       _bits->par_set_bit(i);
     }
+    if (_dual && !_next_bits->at(i)) {
+      _next_bits->par_set_bit(i);
+    }
     if (copied) {
       _to_label[worker_id]->append((void*) slot);
     } else {
@@ -104,10 +149,17 @@ public:
 
   static bool is_set(const void* obj) { return _bits->at(index(obj)); }
 
+  // Memory of the bitmaps
+  static size_t bitmap_bytes();
+
   // A region is freed
   static void clear_region(HeapRegion* hr);
-  // The sets are invalidated
+  // The sets are invalidated: clear the bits, drop a rebuild
   static void clear_all();
+
+  // At the start of every young and mixed pause: swap if the rebuild is
+  // done
+  static void begin_pause();
 
   // Concurrent-start pause, before the H2 card scan: 'marks' when the sets
   // are complete. The card scan then skips the old cards
@@ -116,7 +168,9 @@ public:
   // After the H2 card scan (the next TAMS are set, evacuation not started)
   static void mark(WorkGang* workers);
 
-  // At the end of every young and mixed pause: label the copied targets
+  // At the end of every young and mixed pause, after the merge: label the
+  // copied targets; in a concurrent-start pause that marked, start a
+  // rebuild if one is due
   static void end_pause();
 };
 

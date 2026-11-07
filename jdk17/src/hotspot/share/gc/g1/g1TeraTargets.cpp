@@ -547,7 +547,7 @@ void G1TeraTargets::start_rebuild() {
   GrowableArrayCHeap<uint, mtGC> all(0);
   G1TeraBackRefs::list_all_cards(_list, &all);
 
-  // The regions whose set is All keep it and their bits
+  // The regions whose set is of the form Regions keep it and their bits
   _next_bits->clear();
   G1CollectedHeap* const g1h = G1CollectedHeap::heap();
   for (int i = 0; i < all.length(); i++) {
@@ -614,7 +614,7 @@ void G1TeraTargets::swap() {
   _running = false;
   if (TeraHeapStatistics) {
     thlog_or_tty->print_cr("[SHRS][TARGET_REBUILD] | STATE = DONE | LISTED_CARDS = " SIZE_FORMAT
-                           " | ALL_REGIONS = " SIZE_FORMAT " | CARDS = " SIZE_FORMAT " | CLEANED = " SIZE_FORMAT
+                           " | REGION_SETS = " SIZE_FORMAT " | CARDS = " SIZE_FORMAT " | CLEANED = " SIZE_FORMAT
                            " | OLD_SLOTS = " SIZE_FORMAT " | RECORDED = " SIZE_FORMAT " | LABELED = " SIZE_FORMAT
                            " | FLUSHES = " SIZE_FORMAT " | BITS_BEFORE = " SIZE_FORMAT " | BITS_AFTER = " SIZE_FORMAT
                            " | SET_ENTRIES_BEFORE = " SIZE_FORMAT " | SET_ENTRIES_AFTER = " SIZE_FORMAT

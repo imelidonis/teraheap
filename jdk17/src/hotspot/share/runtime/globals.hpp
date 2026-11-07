@@ -1040,8 +1040,8 @@ const intx ObjectAlignmentInBytes = 8;
                                                                             \
   product(uintx, TeraBackRefRemSetCoarsePercent, 50,                        \
           "When the 2MB parts of a back-reference set cover more than "     \
-          "this percent of the used H2, the set stands for all the old H2 " \
-          "cards")                                                          \
+          "this percent of the used H2, the set keeps one bit per H2 "      \
+          "region instead (the old cards of those H2 regions)")            \
           range(1, 100)                                                     \
                                                                             \
   product(bool, VerifyTeraBackRefRemSet, false, DIAGNOSTIC,                 \
@@ -1058,7 +1058,7 @@ const intx ObjectAlignmentInBytes = 8;
           "The concurrent-start pause (or, with TeraConcurrentH2RootScan, " \
           "the concurrent H2 root scan) scans only the old H2 cards in "    \
           "the back-reference sets, instead of every old H2 card, when "    \
-          "the sets are complete. Regions whose set is of the form All "    \
+          "the sets are complete. Regions whose set keeps H2 regions "      \
           "are not scanned for: their objects that the last marking "       \
           "found live are marked. Needs TeraBackRefRemSet")                 \
                                                                             \

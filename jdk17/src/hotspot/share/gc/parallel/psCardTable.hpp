@@ -90,14 +90,22 @@ class PSCardTable: public CardTable {
     size_t walked_cards;   // card-table entries of the worker's stripes
     size_t scanned_cards;  // cards in the runs it scanned
     jlong  scan_ticks;     // time in h2_scan_card_range (os::elapsed_counter)
-    H2WalkStats() : walked_cards(0), scanned_cards(0), scan_ticks(0) { }
+    // The part of scanned_cards and scan_ticks in stripes whose old cards
+    // were scanned only because of the region mask
+    size_t mask_scanned_cards;
+    jlong  mask_scan_ticks;
+    H2WalkStats() : walked_cards(0), scanned_cards(0), scan_ticks(0),
+                    mask_scanned_cards(0), mask_scan_ticks(0) { }
   };
 
+  // 'region_mask': without scan_old, also scan the old cards of the H2
+  // regions in the mask of G1TeraBackRefScan (a G1 mixed GC).
   // 'stats': NULL, or filled with what this worker did
   void h2_scavenge_contents_parallel( H2ToH1Closure* cl,
                                   uint stripe_number,
                                   uint stripe_total, 
                                   bool scan_old,
+                                  bool region_mask = false,
                                   H2WalkStats* stats = NULL
                                   );
 

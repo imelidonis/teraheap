@@ -44,7 +44,8 @@ public:
 // a card after its references are gone. Every TeraH2TargetRebuildCycles
 // concurrent starts, a rebuild drops them:
 //  - at the end of the concurrent-start pause, the cards of every set are
-//    listed. A region whose set is All keeps it (its cards are not known)
+//    listed. A region whose set is of the form Regions keeps it (its
+//    cards are not listed)
 //    and its bits. From then on, every pause records into both the
 //    bitmaps and both the sets (current and next)
 //  - the rebuild threads (TeraH2TargetRebuildThreads, in the suspendible

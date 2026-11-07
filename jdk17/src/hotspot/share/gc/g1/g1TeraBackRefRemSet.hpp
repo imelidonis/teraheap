@@ -25,21 +25,27 @@ class WorkGang;
 // never misses a card that points into its region.
 
 // The H2 cards of one old region, in one of three forms (small to large):
-//  - Sparse: sorted, unique card indices, at most TeraBackRefRemSetSparseMax
-//  - Coarse: one bit per 2MB part of H2 (a chunk). The bitmap covers the
-//            used H2 only and grows with it
-//  - All:    every old H2 card. Used when the chunks cover more than
-//            TeraBackRefRemSetCoarsePercent of the used H2
+//  - Sparse:  sorted, unique card indices, at most TeraBackRefRemSetSparseMax
+//  - Coarse:  one bit per 2MB part of H2 (a chunk). The bitmap covers the
+//             used H2 only and grows with it
+//  - Regions: one bit per H2 region (H2RegionSize): the old cards of those
+//             H2 regions. Used when the chunks cover more than
+//             TeraBackRefRemSetCoarsePercent of the used H2. A mixed GC
+//             that collects the region scans the old cards of its H2
+//             regions in the card walk (G1TeraBackRefScan)
 // Only one thread changes a set at a time.
 class G1TeraBackRefCardSet : public CHeapObj<mtGC> {
 public:
-  enum Form { Sparse, Coarse, All };
+  enum Form { Sparse, Coarse, Regions };
 
   // A chunk is 2MB: 2^chunk_card_shift cards
   static const uint chunk_card_shift = 21 - TERA_CARD_SIZE;
   STATIC_ASSERT(TERA_CARD_SIZE < 21);
 
 private:
+  // An H2 region is 2^_region_card_shift cards (set at initialization)
+  static uint _region_card_shift;
+
   Form      _form;
 
   // Sparse
@@ -47,20 +53,39 @@ private:
   uint      _len;
   uint      _cap;
 
-  // Coarse
-  uint64_t* _chunk_bits;
-  size_t    _chunk_words;   // words allocated in _chunk_bits
-  size_t    _chunk_count;   // bits set
+  // Coarse: one bit per chunk. Regions: one bit per H2 region
+  uint64_t* _bits;
+  size_t    _words;   // words allocated in _bits
+  size_t    _count;   // bits set
 
   void add_to_sparse(const uint32_t* cards, uint n);
   void add_to_coarse(const uint32_t* cards, uint n);
-  void grow_chunk_bits(size_t chunk);
+  void add_to_regions(const uint32_t* cards, uint n);
+  // Make the bitmap cover bit 'index' and 'used' bits
+  void grow_bits(size_t index, size_t used);
+  void set_bit(size_t index) {
+    uint64_t* const word = &_bits[index / BitsPerWord];
+    const uint64_t bit = (uint64_t) 1 << (index % BitsPerWord);
+    if ((*word & bit) == 0) {
+      *word |= bit;
+      _count++;
+    }
+  }
+  bool bit_is_set(size_t index) const {
+    return index / BitsPerWord < _words &&
+           ((_bits[index / BitsPerWord] >> (index % BitsPerWord)) & 1) != 0;
+  }
   void to_coarse();
-  void to_all();
+  void to_regions();
 
 public:
   G1TeraBackRefCardSet();
   ~G1TeraBackRefCardSet();
+
+  static void set_region_card_shift(uint shift) { _region_card_shift = shift; }
+  static uint region_card_shift()               { return _region_card_shift; }
+  // The H2 region of a card
+  static size_t region_of(uint32_t card)        { return card >> _region_card_shift; }
 
   Form form() const      { return _form; }
   bool is_empty() const  { return _form == Sparse && _len == 0; }
@@ -71,24 +96,34 @@ public:
   const uint32_t* sparse_cards() const { return _cards; }
 
   // Coarse: the chunks
-  size_t chunk_words() const { return _chunk_words; }
-  size_t chunk_count() const { return _chunk_count; }
+  size_t chunk_count() const { return _form == Coarse ? _count : 0; }
   bool chunk_is_set(size_t chunk) const {
-    return chunk / BitsPerWord < _chunk_words &&
-           ((_chunk_bits[chunk / BitsPerWord] >> (chunk % BitsPerWord)) & 1) != 0;
+    assert(_form == Coarse, "must be");
+    return bit_is_set(chunk);
   }
+
+  // Regions: the H2 regions
+  size_t region_count() const { return _form == Regions ? _count : 0; }
+  bool region_is_set(size_t region) const {
+    assert(_form == Regions, "must be");
+    return bit_is_set(region);
+  }
+
+  // Coarse and Regions: the bitmap
+  size_t bit_words() const       { return _words; }
+  const uint64_t* bits() const   { return _bits; }
 
   // Add n sorted, unique card indices
   void add(const uint32_t* cards, uint n);
 
-  // True if the set holds card (always true for All)
+  // True if the set holds card
   bool contains(uint32_t card) const;
 
   // Empty the set and free its memory
   void clear();
 
-  // Make the set of the form All
-  void make_all() { to_all(); }
+  // Make this empty set a copy of a set of the form Regions
+  void copy_regions(const G1TeraBackRefCardSet* from);
 };
 
 // The sets of all G1 regions, and the buffers the GC workers fill during
@@ -107,7 +142,7 @@ public:
 //    and the sets are complete only after it (is_complete()). With
 //    TeraBackRefRootScan and complete sets, only the old cards of the sets
 //    are scanned for (G1TeraBackRefScan::list_roots()), and the sets of
-//    the form All are kept. With TeraH2TargetBitmap and complete sets,
+//    the form Regions are kept. With TeraH2TargetBitmap and complete sets,
 //    the sets are kept and the old cards are not scanned: the pause marks
 //    from the target bitmap (g1TeraTargets.hpp) and records as other
 //    pauses do
@@ -145,6 +180,7 @@ private:
   static Buffer**               _buffers;   // one per GC worker
   static char*                  _h2_start;
   static size_t                 _used_chunks;
+  static size_t                 _used_h2_regions;
   static bool                   _valid;
   static bool                   _rebuild;   // this pause records every slot
   // With TeraH2TargetBitmap, a Full GC records every H2 slot that points
@@ -186,7 +222,7 @@ private:
   // Mixed GCs: the old regions of the collection set and their sets
   static size_t _cset_old_regions;
   static size_t _cset_set_cards;         // coarse sets count 256 cards per chunk
-  static size_t _cset_all_regions;
+  static size_t _cset_region_sets;
 
   static void print_stats();
   static void reset_stats();
@@ -231,17 +267,18 @@ public:
   static bool add_concurrent(uint region, uint32_t* a, size_t n, bool next = false);
 
   // Target bitmap rebuild, at safepoints. begin_next(): from now on the
-  // pauses add to the next sets too; the regions in 'all' start with a
-  // next set of the form All (their cards are not known). swap_next():
-  // the next sets replace the sets. drop_next(): the rebuild stopped
+  // pauses add to the next sets too; the regions in 'regions_form' start
+  // with a copy of their set of the form Regions (their cards are not
+  // listed). swap_next(): the next sets replace the sets. drop_next(): the
+  // rebuild stopped
   static bool has_next() { return _next_sets != NULL; }
-  static void begin_next(const GrowableArrayCHeap<uint, mtGC>* all);
+  static void begin_next(const GrowableArrayCHeap<uint, mtGC>* regions_form);
   static void swap_next();
   static void drop_next();
   // Every card of the sets below the H2 top (sorted, unique) into 'out',
-  // and the regions whose set is All into 'all'
-  static void list_all_cards(GrowableArrayCHeap<uint32_t, mtGC>* out, GrowableArrayCHeap<uint, mtGC>* all);
-  // Statistics: the summed set sizes (set_card_count, All counts 0), of
+  // and the regions whose set is of the form Regions into 'regions_form'
+  static void list_all_cards(GrowableArrayCHeap<uint32_t, mtGC>* out, GrowableArrayCHeap<uint, mtGC>* regions_form);
+  // Statistics: the summed set sizes (set_card_count, Regions counts 0), of
   // the sets or of the next sets
   static size_t total_entries(bool next);
 
@@ -281,9 +318,11 @@ public:
 
   // Pause-time model (TeraH2ScanPauseModel): the H2 cards the set of
   // 'region' stands for, or 0 if it has none. A coarse set counts every
-  // card of its chunks; a set of the form All counts 'all_cards' (the
-  // old cards a full walk scans)
+  // card of its chunks; a set of the form Regions counts the share of
+  // 'all_cards' (the old cards a full walk scans) in its H2 regions
   static size_t set_card_count(uint region, size_t all_cards);
+  // The set of 'region' is of the form Regions
+  static bool has_regions_form(uint region);
 
   // Non-clean H2 cards the last concurrent H2 root scan visited (0 if
   // none ran): an estimate of the cards a full old-card walk scans
@@ -302,6 +341,7 @@ public:
   // when the H2 allocator state is up to date (after
   // TeraHeap::update_allocator_state() in a pause).
   static size_t used_chunks() { return _used_chunks; }
+  static size_t used_h2_regions() { return _used_h2_regions; }
   static void update_used_h2();
 
   // The set of a region: NULL if it has none, or created on first use
@@ -312,9 +352,9 @@ public:
   static G1TeraBackRefCardSet* set_for(uint region);
 
   // Empty the set of one region, or of all regions (but, with
-  // keep_all_form, the sets of the form All)
+  // keep_regions_form, the sets of the form Regions)
   static void clear_region(uint region);
-  static void clear_all(bool keep_all_form = false);
+  static void clear_all(bool keep_regions_form = false);
 
   // Record that H2 card 'card' may hold a reference into old region
   // 'region': slot 'slot', which points to 'target'. Called by GC worker
@@ -354,8 +394,15 @@ public:
 // (see ScanH2BackRefSetsTask in g1CollectedHeap.cpp). Before each optional
 // increment, the cards of the new regions' sets are listed, minus the
 // cards already scanned in the pause. A pause falls back to the full
-// old-card walk when the sets are not valid, or when a region of the
-// collection set (or an optional one) has a set of the form All.
+// old-card walk when the sets are not valid.
+//
+// A set of the form Regions knows only the H2 regions of its cards. The
+// H2 regions of such sets in the collection set, and among the optional
+// regions, make the mask: the card walk scans the old cards of the mask's
+// H2 regions, as a full walk does, and no other old card. The listed
+// cards leave out those in the mask, so the set scan does not scan them
+// again. The walk handles one H2 region per stripe, so it tests the mask
+// once per stripe.
 //
 // Root scan (TeraBackRefRootScan): when the sets are complete, the
 // concurrent-start pause lists the old cards of every set before it
@@ -365,9 +412,8 @@ public:
 // are scanned instead of every old card: by this pause after the walk,
 // as a mixed GC scans its sets, or by the concurrent H2 root scan. They
 // give the marking roots, and the slots that rebuild the sets, so stale
-// entries go away as with a full walk. A set of the form All tells
-// nothing about its cards: its region is not scanned for, and keeps its
-// set. Instead the objects of the region that the last marking found
+// entries go away as with a full walk. A set of the form Regions does
+// not list its cards: its region is not scanned for, and keeps its set. Instead the objects of the region that the last marking found
 // live (the objects G1 keeps up to date) are marked in this pause.
 class G1TeraBackRefScan : AllStatic {
 public:
@@ -385,7 +431,7 @@ private:
   // Root scan (TeraBackRefRootScan)
   static bool          _roots;        // this concurrent-start pause listed the cards of every set
   static CardList*     _conc_roots;   // the list for the concurrent H2 root scan, or NULL
-  static GrowableArrayCHeap<uint, mtGC>* _all_regions;  // regions whose set is All
+  static GrowableArrayCHeap<uint, mtGC>* _all_regions;  // regions whose set is of the form Regions
   static size_t        _all_marked_objects;
   static size_t        _all_marked_bytes;
   static double        _all_mark_ms;
@@ -396,7 +442,19 @@ private:
   static size_t        _optional_cards;
   static double        _list_ms;
 
+  // Mixed GCs: the H2 regions whose old cards the walk scans, one bit per
+  // H2 region; _mask_regions bits are set, from _mask_sets sets
+  static uint64_t*     _mask;
+  static size_t        _mask_words;
+  static size_t        _mask_regions;
+  static size_t        _mask_sets;
+
   static const int cards_per_claim = 256;
+
+  static void build_mask(G1CollectionSet* cset);
+  static void clear_mask();
+  friend class G1TeraBackRefMaskClosure;
+  static void add_to_mask(const G1TeraBackRefCardSet* set);
 
   // List the old cards of the sets of the collection set's old regions
   // from entry _cset_listed on, minus the cards in _done
@@ -411,11 +469,11 @@ public:
   // Root scan: in the concurrent-start pause, before the sets are emptied,
   // when they are complete. Lists the old cards of every set (for this
   // pause, or with TeraConcurrentH2RootScan for the concurrent H2 root
-  // scan) and the regions whose set is All
+  // scan) and the regions whose set is of the form Regions
   static void list_roots();
   // This concurrent-start pause listed the roots
   static bool has_roots() { return _roots; }
-  // Mark the objects of the regions whose set is All that the last
+  // Mark the objects of the regions whose set is of the form Regions that the last
   // marking found live. In the concurrent-start pause, after the next
   // TAMS are set
   static void mark_all_form_regions();
@@ -427,6 +485,19 @@ public:
   // After the collection set is chosen, in every young and mixed pause
   static void begin_pause(G1CollectionSet* cset, bool mixed, bool concurrent_start);
   static bool is_active() { return _active; }
+
+  // The mask: H2 regions whose old cards this pause's walk scans
+  static size_t mask_regions() { return _mask_regions; }
+  // The walk of the cards of H2 [from, to) scans the old cards (only
+  // when mask_regions() > 0)
+  static bool mask_covers(const void* from, const void* to);
+  static bool mask_contains(uint32_t card) {
+    if (_mask_regions == 0) {
+      return false;
+    }
+    const size_t r = G1TeraBackRefCardSet::region_of(card);
+    return r / BitsPerWord < _mask_words && ((_mask[r / BitsPerWord] >> (r % BitsPerWord)) & 1) != 0;
+  }
 
   // Before an optional increment: list the cards of its regions. Returns
   // true if there is something to scan.

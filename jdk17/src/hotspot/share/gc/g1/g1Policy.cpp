@@ -543,6 +543,7 @@ void G1Policy::record_collection_pause_start(double start_time_sec) {
   _h2_set_scan_ms = 0.0;
   _h2_walked_cards = 0;
   _h2_walk_scanned_cards = 0;
+  _h2_mask_scanned_cards = 0;
   _h2_set_scanned_cards = 0;
   _h2_set_entries = 0;
   _h2_walk_ran = false;
@@ -1170,9 +1171,14 @@ double G1Policy::predict_region_h2_scan_time_ms(HeapRegion* hr) const {
       !G1TeraBackRefs::is_complete() || !hr->is_old()) {
     return 0.0;
   }
-  // A set of the form All makes the pause walk every old card
   const size_t cards = G1TeraBackRefs::set_card_count(hr->hrm_index(), h2_full_walk_cards());
-  return cards == 0 ? 0.0 : _analytics->predict_h2_set_scan_time_ms(cards);
+  if (cards == 0) {
+    return 0.0;
+  }
+  // A set of the form Regions: the walk scans the old cards of its H2
+  // regions, at the walk's cost per scanned card
+  return G1TeraBackRefs::has_regions_form(hr->hrm_index()) ? _analytics->predict_h2_scan_time_ms(cards)
+                                                            : _analytics->predict_h2_set_scan_time_ms(cards);
 }
 
 class G1H2PredictCSetClosure : public HeapRegionClosure {
@@ -1205,13 +1211,15 @@ void G1Policy::record_h2_scan_prediction() {
 }
 
 void G1Policy::record_h2_walk(double task_ms, uint workers, double sum_walk_ms, double sum_scan_ms,
-                              size_t walked_cards, size_t scanned_cards, bool full_walk) {
+                              size_t walked_cards, size_t scanned_cards, size_t mask_scanned_cards,
+                              bool full_walk) {
   const double n = MAX2(workers, 1u);
   _h2_task_ms += task_ms;
   _h2_walk_ms += sum_walk_ms / n;
   _h2_scan_ms += sum_scan_ms / n;
   _h2_walked_cards += walked_cards;
   _h2_walk_scanned_cards += scanned_cards;
+  _h2_mask_scanned_cards += mask_scanned_cards;
   _h2_walk_ran = true;
   _h2_full_walk = full_walk;
 }
@@ -1241,7 +1249,8 @@ void G1Policy::report_h2_card_scan(bool for_young_gc, bool update_stats) {
     // A concurrent-start pause that walks the old cards (no
     // TeraConcurrentH2RootScan) is young-only, but its count belongs to
     // the full walks
-    _analytics->report_h2_walk_scanned_cards((double) _h2_walk_scanned_cards, for_young_gc, _h2_full_walk);
+    _analytics->report_h2_walk_scanned_cards((double) (_h2_walk_scanned_cards - _h2_mask_scanned_cards),
+                                             for_young_gc, _h2_full_walk);
   }
   // Per set entry, the unit of the per-region prediction: a card shared
   // by several sets is scanned once but predicted once per set
@@ -1251,12 +1260,14 @@ void G1Policy::report_h2_card_scan(bool for_young_gc, bool update_stats) {
 
   if (TeraHeapStatistics && _h2_walk_ran) {
     thlog_or_tty->print_cr("[SHRS][MODEL] | PAUSE = %s | FULL_WALK = %s | WALKED_CARDS = " SIZE_FORMAT
-                           " | WALK_SCANNED_CARDS = " SIZE_FORMAT " | SET_SCANNED_CARDS = " SIZE_FORMAT
+                           " | WALK_SCANNED_CARDS = " SIZE_FORMAT " | MASK_SCANNED_CARDS = " SIZE_FORMAT
+                           " | SET_SCANNED_CARDS = " SIZE_FORMAT
                            " | SET_ENTRIES = " SIZE_FORMAT
                            " | WALK_MS = %.3f | SCAN_MS = %.3f | SET_SCAN_MS = %.3f"
                            " | MEASURED_MS = %.3f | PREDICTED_MS = %.3f | MODEL = %s",
                            for_young_gc ? "young" : "mixed", _h2_full_walk ? "true" : "false",
-                           _h2_walked_cards, _h2_walk_scanned_cards, _h2_set_scanned_cards, _h2_set_entries,
+                           _h2_walked_cards, _h2_walk_scanned_cards, _h2_mask_scanned_cards,
+                           _h2_set_scanned_cards, _h2_set_entries,
                            _h2_walk_ms, _h2_scan_ms, _h2_set_scan_ms, _h2_task_ms, _h2_predicted_ms,
                            TeraH2ScanPauseModel ? "on" : "off");
   }

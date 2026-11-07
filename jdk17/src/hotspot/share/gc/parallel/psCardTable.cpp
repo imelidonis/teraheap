@@ -359,6 +359,7 @@ void PSCardTable::h2_scavenge_contents_parallel(
 													  uint stripe_number, //_worker_id
 													  uint stripe_total,  //total gc threads
 													  bool scan_old,      //the old cards are scanned : mixed gc, young + initial marking gc
+                            bool region_mask,
                             H2WalkStats* stats
                             ) {
                      
@@ -454,13 +455,20 @@ void PSCardTable::h2_scavenge_contents_parallel(
 
 
 
+    // The old cards of the stripe are scanned too when its H2 regions are
+    // in the region mask (one H2 region per stripe, or the regions of an
+    // object that spans several)
+    const bool by_mask = !scan_old && region_mask &&
+                         G1TeraBackRefScan::mask_covers(addr_for(worker_start_card), addr_for(worker_end_card));
+    const bool stripe_scan_old = scan_old || by_mask;
+
     // this thread scans from worker_start_card to worker_end_card 
     // those cards are in the threads' stripe
 		CardValue* current_card = worker_start_card;
 		while (current_card < worker_end_card) {
 			
       // skip any clean cards (no back refs here)
-      while (current_card < worker_end_card && th_card_is_clean(*current_card, scan_old)) {
+      while (current_card < worker_end_card && th_card_is_clean(*current_card, stripe_scan_old)) {
         current_card++;
 			}
 
@@ -469,9 +477,9 @@ void PSCardTable::h2_scavenge_contents_parallel(
       //dirty card found
 			CardValue* first_unclean_card = current_card;
 			// Find last dirty card in sequence
-			while (current_card < worker_end_card && !th_card_is_clean(*current_card, scan_old)) {
+			while (current_card < worker_end_card && !th_card_is_clean(*current_card, stripe_scan_old)) {
 				
-        while (current_card < worker_end_card && !th_card_is_clean(*current_card, scan_old)) {
+        while (current_card < worker_end_card && !th_card_is_clean(*current_card, stripe_scan_old)) {
 					current_card++;
         }
         
@@ -526,8 +534,14 @@ void PSCardTable::h2_scavenge_contents_parallel(
         last_scanned = h2_scan_card_range(cl, first_unclean_card, following_clean_card,
                                           last_scanned, first_object_within_slice, sp_top);
         if (stats != NULL) {
-          stats->scan_ticks += os::elapsed_counter() - scan_start;
-          stats->scanned_cards += pointer_delta(following_clean_card, first_unclean_card, sizeof(CardValue));
+          const jlong ticks = os::elapsed_counter() - scan_start;
+          const size_t cards = pointer_delta(following_clean_card, first_unclean_card, sizeof(CardValue));
+          stats->scan_ticks += ticks;
+          stats->scanned_cards += cards;
+          if (by_mask) {
+            stats->mask_scan_ticks += ticks;
+            stats->mask_scanned_cards += cards;
+          }
         }
       }
 			// "current_card" is still the "following_clean_card" or

@@ -276,9 +276,12 @@ public:
   // for this pause, printed with the measurement
   void record_h2_scan_prediction();
   // After the H2 card walk of a pause. The times are summed over the
-  // workers; 'full_walk': it scanned the old cards too
+  // workers; 'full_walk': it scanned the old cards too. 'mask_scanned_cards':
+  // the part of 'scanned_cards' in the H2 regions of the region mask
+  // (G1TeraBackRefScan): it counts for the cost per card, not for the
+  // number of cards a walk scans
   void record_h2_walk(double task_ms, uint workers, double sum_walk_ms, double sum_scan_ms,
-                      size_t walked_cards, size_t scanned_cards, bool full_walk);
+                      size_t walked_cards, size_t scanned_cards, size_t mask_scanned_cards, bool full_walk);
   // After each scan of the back-reference sets of a pause. 'set_entries':
   // the summed set sizes of the regions it scanned for
   void record_h2_set_scan(double task_ms, uint workers, double sum_scan_ms, size_t scanned_cards,
@@ -291,6 +294,7 @@ private:
   double _h2_set_scan_ms = 0.0;      // average per worker: scanning set cards
   size_t _h2_walked_cards = 0;
   size_t _h2_walk_scanned_cards = 0;
+  size_t _h2_mask_scanned_cards = 0;
   size_t _h2_set_scanned_cards = 0;
   size_t _h2_set_entries = 0;
   bool   _h2_walk_ran = false;

@@ -132,7 +132,8 @@ struct H2ScanTaskStats {
   volatile jlong  scan_ticks;     // scanning cards
   volatile size_t walked_cards;
   volatile size_t scanned_cards;
-  H2ScanTaskStats() : walk_ticks(0), scan_ticks(0), walked_cards(0), scanned_cards(0) { }
+  volatile size_t mask_scanned_cards;   // of scanned_cards: old cards of the region mask
+  H2ScanTaskStats() : walk_ticks(0), scan_ticks(0), walked_cards(0), scanned_cards(0), mask_scanned_cards(0) { }
   double walk_ms() const { return TimeHelper::counter_to_millis(walk_ticks); }
   double scan_ms() const { return TimeHelper::counter_to_millis(scan_ticks); }
 };
@@ -179,23 +180,27 @@ public:
     //    concurrent H2 root scan visits the old cards during marking
     //  - a concurrent-start pause that marks from the target bitmap
     //    (TeraH2TargetBitmap)
+    // A mixed GC that scans the sets still scans the old cards of the H2
+    // regions in the region mask (sets of the form Regions)
+    const bool region_mask = G1TeraBackRefScan::is_active() && G1TeraBackRefScan::mask_regions() > 0;
     const bool scan_old = _g1h->collector_state()->th_should_scan_old_cards() &&
                           !G1TeraBackRefScan::is_active() &&
                           !G1TeraTargets::marks_this_pause() &&
                           !(TeraConcurrentH2RootScan && _g1h->collector_state()->in_concurrent_start_gc());
     _scan_old = scan_old;   // the same in every worker
     if (!_measure) {
-      _g1h->th_card_table()->h2_scavenge_contents_parallel(&cl, worker_id, _num_workers, scan_old);
+      _g1h->th_card_table()->h2_scavenge_contents_parallel(&cl, worker_id, _num_workers, scan_old, region_mask);
       return;
     }
     PSCardTable::H2WalkStats ws;
     const jlong start = os::elapsed_counter();
-    _g1h->th_card_table()->h2_scavenge_contents_parallel(&cl, worker_id, _num_workers, scan_old, &ws);
+    _g1h->th_card_table()->h2_scavenge_contents_parallel(&cl, worker_id, _num_workers, scan_old, region_mask, &ws);
     const jlong total = os::elapsed_counter() - start;
     Atomic::add(&_stats.walk_ticks, MAX2(total - ws.scan_ticks, (jlong) 0));
     Atomic::add(&_stats.scan_ticks, ws.scan_ticks);
     Atomic::add(&_stats.walked_cards, ws.walked_cards);
     Atomic::add(&_stats.scanned_cards, ws.scanned_cards);
+    Atomic::add(&_stats.mask_scanned_cards, ws.mask_scanned_cards);
   }
 };
 
@@ -3416,7 +3421,7 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
             const H2ScanTaskStats& st = scan_h2.stats();
             policy()->record_h2_walk(task_time.seconds() * 1000.0, workers()->active_workers(),
                                      st.walk_ms(), st.scan_ms(), st.walked_cards, st.scanned_cards,
-                                     scan_h2.scanned_old());
+                                     st.mask_scanned_cards, scan_h2.scanned_old());
           }
 
           if (G1TeraBackRefScan::is_active()) {
@@ -3430,7 +3435,8 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
             }
           }
 
-          // Root scan: the regions whose set is All were not scanned for.
+          // Root scan: the regions whose set is of the form Regions were
+          // not scanned for.
           // Mark their objects instead (the next TAMS are set, and no
           // worker marks now)
           if (G1TeraBackRefs::is_enabled() && G1TeraBackRefScan::has_roots()) {

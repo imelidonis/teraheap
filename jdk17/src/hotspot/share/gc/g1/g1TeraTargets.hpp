@@ -149,6 +149,14 @@ public:
 
   static bool is_set(const void* obj) { return _bits->at(index(obj)); }
 
+  // A Full GC found an H2 slot that points to 'target' (its new address)
+  static void set_full_gc(oop target) {
+    const BitMap::idx_t i = index(cast_from_oop<HeapWord*>(target));
+    if (!_bits->at(i)) {
+      _bits->par_set_bit(i);
+    }
+  }
+
   // Memory of the bitmaps
   static size_t bitmap_bytes();
 

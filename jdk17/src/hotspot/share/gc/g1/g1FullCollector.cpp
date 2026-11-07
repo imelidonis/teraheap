@@ -38,6 +38,7 @@
 #include "gc/g1/g1Policy.hpp"
 #include "gc/g1/g1RegionMarkStatsCache.inline.hpp"
 #include "gc/g1/g1TeraBackRefRemSet.hpp"
+#include "gc/g1/g1TeraTargets.hpp"
 #include "gc/shared/gcTraceTime.inline.hpp"
 #include "gc/shared/preservedMarks.hpp"
 #include "gc/shared/referenceProcessor.hpp"
@@ -234,9 +235,14 @@ void G1FullCollector::prepare_collection() {
 
 #ifdef TERA_CARDS
   // Full GC moves the old objects: the H2 back-reference sets are empty
-  // and not valid until the next concurrent-start pause
+  // and not valid until the next concurrent-start pause. With the target
+  // bitmap, this Full GC records every H2 -> H1 slot as it adjusts it, and
+  // the sets and the bitmap are complete after it
   if (G1TeraBackRefs::is_enabled()) {
     G1TeraBackRefs::invalidate();
+    if (G1TeraTargets::is_enabled()) {
+      G1TeraBackRefs::begin_full_gc();
+    }
   }
 #endif
 
@@ -338,6 +344,14 @@ void G1FullCollector::complete_collection() {
   _heap->concurrent_mark()->clear_next_bitmap(_heap->workers());
 
   _heap->prepare_heap_for_mutators();
+
+#ifdef TERA_CARDS
+  // Target bitmap: the regions are old now; add the slots this Full GC
+  // recorded to the sets
+  if (G1TeraBackRefs::is_enabled() && G1TeraBackRefs::is_full_gc_recording()) {
+    G1TeraBackRefs::end_full_gc(_heap->workers());
+  }
+#endif
 
   if (EnableTeraHeap) {
     // Called only in debug mode

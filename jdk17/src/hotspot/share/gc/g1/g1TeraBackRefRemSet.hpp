@@ -147,6 +147,9 @@ private:
   static size_t                 _used_chunks;
   static bool                   _valid;
   static bool                   _rebuild;   // this pause records every slot
+  // With TeraH2TargetBitmap, a Full GC records every H2 slot that points
+  // to H1 while it adjusts pointers, and the sets are complete after it
+  static bool                   _full_gc_recording;
   // Valid and holding every slot: set at the concurrent-start pause, or,
   // with TeraConcurrentH2RootScan, when the concurrent H2 root scan has
   // added its slots
@@ -173,7 +176,7 @@ private:
     size_t set_groups_skipped;
   };
   static PaddedEnd<WorkerStats>* _stats;
-  enum PauseKind { YoungPause, MixedPause, ConcurrentStartPause };
+  enum PauseKind { YoungPause, MixedPause, ConcurrentStartPause, FullPause };
   static PauseKind _pause_kind;
   static size_t _merge_entries;          // entries in the buffers at the merge
   static size_t _merged_regions;
@@ -249,8 +252,20 @@ public:
   // sets and empty them
   static void merge_buffers(WorkGang* workers);
   // Full GC: empty the sets; they are not valid until the next
-  // concurrent-start pause
+  // concurrent-start pause. With TeraH2TargetBitmap, the Full GC records
+  // the slots instead (begin_full_gc() .. end_full_gc())
   static void invalidate();
+
+  // Full GC with TeraH2TargetBitmap. begin_full_gc(): after
+  // invalidate(), before pointer adjustment. record_full_gc(): GC worker
+  // 'worker_id' found H2 slot 'slot' pointing to 'target', the new address
+  // of an H1 object (entries of regions that are not old after the Full
+  // GC are dropped at the merge). end_full_gc(): when the regions have
+  // their types: add the entries to the sets, which are then complete
+  static void begin_full_gc();
+  static bool is_full_gc_recording() { return _full_gc_recording; }
+  static void record_full_gc(uint worker_id, const void* slot, oop target);
+  static void end_full_gc(WorkGang* workers);
 
   // Check that every H2 slot that points into an old region is in the
   // region's set; fails with guarantee() if one is missing. Walks all of

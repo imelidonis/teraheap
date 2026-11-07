@@ -32,6 +32,7 @@
 #include "gc/g1/g1FullGCMarker.hpp"
 #include "gc/g1/g1FullGCOopClosures.inline.hpp"
 #include "gc/g1/heapRegion.inline.hpp"
+#include "gc/g1/g1TeraBackRefRemSet.hpp"
 #include "gc/shared/gcTraceTime.inline.hpp"
 #include "gc/shared/referenceProcessor.hpp"
 #include "gc/shared/weakProcessor.inline.hpp"
@@ -95,6 +96,33 @@ public:
 };
 #endif // TERA_DEBUG
 
+#ifdef TERA_CARDS
+// Target bitmap: records the fields of an object that moves to H2 and
+// point to H1, after they are adjusted. The slot is the field in the H2
+// copy
+class G1TeraRecordMovedClosure : public BasicOopIterateClosure {
+  const char* const _from;   // the object, where it is now
+  char* const       _to;     // its H2 copy
+  const uint        _worker_id;
+
+  template <class T> void do_oop_work(T* p) {
+    const oop o = RawAccess<>::oop_load(p);
+    if (o != NULL && !Universe::teraHeap()->is_in_h2(o)) {
+      G1TeraBackRefs::record_full_gc(_worker_id, _to + ((const char*) p - _from), o);
+    }
+  }
+
+public:
+  G1TeraRecordMovedClosure(oop from, oop to, uint worker_id) :
+    _from((const char*) cast_from_oop<HeapWord*>(from)),
+    _to((char*) cast_from_oop<HeapWord*>(to)), _worker_id(worker_id) { }
+
+  virtual void do_oop(oop* p)       { do_oop_work(p); }
+  virtual void do_oop(narrowOop* p) { do_oop_work(p); }
+  virtual ReferenceIterationMode reference_iteration_mode() { return DO_FIELDS; }
+};
+#endif
+
 class G1AdjustLiveClosure : public StackObj {
   G1AdjustClosure* _adjust_closure;
   uint worker_id;
@@ -117,6 +145,13 @@ public:
     #endif // TERA_DEBUG
 
       res = object->oop_iterate_size(_adjust_closure);
+
+#ifdef TERA_CARDS
+      if (G1TeraBackRefs::is_enabled() && G1TeraBackRefs::is_full_gc_recording()) {
+        G1TeraRecordMovedClosure rec(object, object->forwardee(), worker_id);
+        object->oop_iterate(&rec);
+      }
+#endif
 
     #ifdef TERA_DBG_VERIFY_CT
       G1ValidateDirtyCardsClosure card_cl(object, worker_id);
@@ -152,6 +187,14 @@ class G1AdjustRegionClosure : public HeapRegionClosure {
       Universe::teraHeap()->thread_enable_groups(_worker_id, cast_from_oop<HeapWord*>(obj), cast_from_oop<HeapWord*>(obj->forwardee()));
       obj->oop_iterate(&cl, MemRegion(r->bottom(), r->top()));
       Universe::teraHeap()->thread_disable_groups(_worker_id);
+#ifdef TERA_CARDS
+      // A humongous object that moves to H2: its fields are back references
+      if (G1TeraBackRefs::is_enabled() && G1TeraBackRefs::is_full_gc_recording() &&
+          EnableTeraHeap && obj->is_forwarded() && Universe::teraHeap()->is_in_h2(obj->forwardee())) {
+        G1TeraRecordMovedClosure rec(obj, obj->forwardee(), _worker_id);
+        obj->oop_iterate(&rec, MemRegion(r->bottom(), r->top()));
+      }
+#endif
     } else if (!r->is_closed_archive() && !r->is_free()) {
       // Closed archive regions never change references and only contain
       // references into other closed regions and are always live. Free
@@ -203,6 +246,12 @@ void G1FullGCAdjustTask::work(uint worker_id) {
 
         th->thread_enable_groups(worker_id, NULL, (HeapWord*) obj);
         _adjust_cl.do_oop(obj);
+#ifdef TERA_CARDS
+        // Target bitmap: the slot and the new address of its object
+        if (G1TeraBackRefs::is_enabled() && G1TeraBackRefs::is_full_gc_recording()) {
+          G1TeraBackRefs::record_full_gc(worker_id, obj, *obj);
+        }
+#endif
         th->thread_disable_groups(worker_id);
 
         obj = th->h2_pop_back_ref_to_adjust(s);

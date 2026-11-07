@@ -32,6 +32,7 @@ size_t                   G1TeraBackRefs::_used_chunks = 0;
 bool                     G1TeraBackRefs::_valid       = false;
 bool                     G1TeraBackRefs::_rebuild     = false;
 bool                     G1TeraBackRefs::_complete    = false;
+bool                     G1TeraBackRefs::_full_gc_recording = false;
 size_t                   G1TeraBackRefs::_last_root_scan_cards = 0;
 uint8_t**                G1TeraBackRefs::_run_states  = NULL;
 size_t*                  G1TeraBackRefs::_run_caps    = NULL;
@@ -449,6 +450,60 @@ void G1TeraBackRefs::invalidate() {
   _complete = false;
 }
 
+void G1TeraBackRefs::begin_full_gc() {
+  assert(_enabled && G1TeraTargets::is_enabled(), "only with TeraH2TargetBitmap");
+  assert(!_valid, "after invalidate()");
+  _full_gc_recording = true;
+  if (TeraHeapStatistics) {
+    reset_stats();
+  }
+}
+
+void G1TeraBackRefs::record_full_gc(uint worker_id, const void* slot, oop target) {
+  assert(_full_gc_recording, "only in a Full GC that records");
+  assert(worker_id < _num_buffers, "worker id out of range: %u", worker_id);
+  if (target == NULL || TeraHeap::is_in_h2(target)) {
+    return;
+  }
+  const uint region = G1CollectedHeap::heap()->addr_to_region(cast_from_oop<HeapWord*>(target));
+  const uint64_t entry = ((uint64_t) region << 32) | card_index(slot);
+  Buffer* const buf = _buffers[worker_id];
+  if (buf->is_empty() || buf->last() != entry) {
+    buf->append(entry);
+  }
+  G1TeraTargets::set_full_gc(target);
+  if (TeraHeapStatistics) {
+    _stats[worker_id].recorded[Rebuild]++;
+  }
+}
+
+void G1TeraBackRefs::end_full_gc(WorkGang* workers) {
+  assert(_full_gc_recording, "only in a Full GC that records");
+  const Ticks start = Ticks::now();
+  _full_gc_recording = false;
+  size_t slots = 0;
+  if (TeraHeapStatistics) {
+    for (uint i = 0; i < _num_buffers; i++) {
+      slots += _stats[i].recorded[Rebuild];
+    }
+    reset_stats();
+  }
+  _valid = true;
+  _complete = true;
+  _rebuild = false;
+  _pause_kind = FullPause;
+  merge_buffers(workers);
+  if (TeraHeapStatistics) {
+    thlog_or_tty->print_cr("[SHRS][TARGETS] | GC = FULL | SLOTS = " SIZE_FORMAT " | ENTRIES = " SIZE_FORMAT
+                           " | MERGED_REGIONS = " SIZE_FORMAT " | SET_ENTRIES = " SIZE_FORMAT
+                           " | MERGE_MS = %.3f", slots, _merge_entries, _merged_regions,
+                           total_entries(false), (Ticks::now() - start).seconds() * 1000.0);
+  }
+  if (VerifyTeraBackRefRemSet) {
+    verify();
+  }
+}
+
 //------------------------------------------------------------------------
 // Merge of the buffers into the sets, at the end of a pause
 //------------------------------------------------------------------------
@@ -834,7 +889,8 @@ void G1TeraBackRefs::print_stats() {
   _max_total_bytes = MAX2(_max_total_bytes, peak_bytes);
 
   const char* const tag = _pause_kind == MixedPause ? "MIXED" :
-                          (_pause_kind == ConcurrentStartPause ? "CONC_START" : "YOUNG");
+                          (_pause_kind == ConcurrentStartPause ? "CONC_START" :
+                          (_pause_kind == FullPause ? "FULL" : "YOUNG"));
 
   thlog_or_tty->print_cr("[SHRS] | GC = %s | RECORDED_DIRTY = " SIZE_FORMAT " | RECORDED_MOVED_OBJECT = " SIZE_FORMAT
                          " | RECORDED_MOVED_TARGET = " SIZE_FORMAT " | RECORDED_REBUILD = " SIZE_FORMAT

@@ -275,9 +275,18 @@ public:
   static void begin_next(const GrowableArrayCHeap<uint, mtGC>* regions_form);
   static void swap_next();
   static void drop_next();
-  // Every card of the sets below the H2 top (sorted, unique) into 'out',
-  // and the regions whose set is of the form Regions into 'regions_form'
-  static void list_all_cards(GrowableArrayCHeap<uint32_t, mtGC>* out, GrowableArrayCHeap<uint, mtGC>* regions_form);
+  // At a safepoint: the cards of the Sparse sets below the H2 top into
+  // 'cards', the 2MB chunks of the Coarse sets into 'chunks' (not
+  // expanded), and the regions whose set is of the form Regions into
+  // 'regions_form'. Neither list is sorted. Returns the first card at or
+  // above the H2 top
+  static uint32_t snapshot_all_sets(GrowableArrayCHeap<uint32_t, mtGC>* cards,
+                                    GrowableArrayCHeap<uint32_t, mtGC>* chunks,
+                                    GrowableArrayCHeap<uint, mtGC>* regions_form);
+  // Anywhere (it reads only its arguments): adds the cards of 'chunks'
+  // below 'top_card' to 'cards', then sorts 'cards' and drops duplicates
+  static void expand_chunks(GrowableArrayCHeap<uint32_t, mtGC>* cards,
+                            GrowableArrayCHeap<uint32_t, mtGC>* chunks, uint32_t top_card);
   // Statistics: the summed set sizes (set_card_count, Regions counts 0), of
   // the sets or of the next sets
   static size_t total_entries(bool next);

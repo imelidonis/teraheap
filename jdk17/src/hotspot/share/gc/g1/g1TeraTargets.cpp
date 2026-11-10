@@ -36,6 +36,8 @@ uint                       G1TeraTargets::_num_workers     = 0;
 G1TeraTargetRebuildThread* G1TeraTargets::_thread          = NULL;
 WorkGang*                  G1TeraTargets::_gang            = NULL;
 G1TeraTargets::CardList*   G1TeraTargets::_list            = NULL;
+G1TeraTargets::CardList*   G1TeraTargets::_chunks          = NULL;
+uint32_t                   G1TeraTargets::_top_card        = 0;
 volatile bool              G1TeraTargets::_dual            = false;
 volatile bool              G1TeraTargets::_running         = false;
 volatile bool              G1TeraTargets::_done            = false;
@@ -50,7 +52,8 @@ double                     G1TeraTargets::_mark_ms         = 0.0;
 
 // Rebuild statistics (TeraHeapStatistics), summed over the threads
 struct G1TeraTargetRebuildStats {
-  size_t listed_cards;
+  size_t listed_cards;   // set by the rebuild thread after the expansion
+  size_t listed_chunks;
   size_t all_regions;
   size_t cards;          // non-clean cards visited
   size_t cleaned;        // old cards cleaned
@@ -61,6 +64,9 @@ struct G1TeraTargetRebuildStats {
   size_t yields;
   jlong  cpu_ns;
   jlong  start_ns;
+  jlong  list_ns;        // the copy of the sets in the pause
+  jlong  start_pause_ns; // all of start_rebuild() in the pause
+  jlong  expand_ns;      // the expansion and sort in the rebuild thread
 };
 static G1TeraTargetRebuildStats _rstats;
 
@@ -216,7 +222,7 @@ void G1TeraTargets::clear_all(const bool* keep) {
     _next_bits->clear();
     if (TeraHeapStatistics) {
       thlog_or_tty->print_cr("[SHRS][TARGET_REBUILD] | STATE = ABORTED | LISTED_CARDS = " SIZE_FORMAT
-                             " | TIME_MS = %.3f", _rstats.listed_cards,
+                             " | TIME_MS = %.3f", Atomic::load(&_rstats.listed_cards),
                              (os::javaTimeNanos() - _rstats.start_ns) / 1e6);
     }
   }
@@ -584,12 +590,18 @@ public:
 void G1TeraTargets::start_rebuild() {
   assert_at_safepoint();
   assert(!_running && G1TeraBackRefs::is_complete(), "sanity");
+  const jlong list_start = TeraHeapStatistics ? os::javaTimeNanos() : 0;
   if (_list == NULL) {
     _list = new CardList(0);
+    _chunks = new CardList(0);
   }
   _list->trunc_to(0);
+  _chunks->trunc_to(0);
+  // Only a copy of the sets: the rebuild thread expands the chunks into
+  // cards and sorts them (run_rebuild)
   GrowableArrayCHeap<uint, mtGC> all(0);
-  G1TeraBackRefs::list_all_cards(_list, &all);
+  _top_card = G1TeraBackRefs::snapshot_all_sets(_list, _chunks, &all);
+  const jlong list_end = TeraHeapStatistics ? os::javaTimeNanos() : 0;
 
   // The regions whose set is of the form Regions keep it and their bits
   _next_bits->clear();
@@ -605,9 +617,13 @@ void G1TeraTargets::start_rebuild() {
   G1TeraBackRefs::begin_next(&all);
 
   memset(&_rstats, 0, sizeof(_rstats));
-  _rstats.listed_cards = (size_t) _list->length();
+  _rstats.listed_chunks = (size_t) _chunks->length();
   _rstats.all_regions = (size_t) all.length();
   _rstats.start_ns = os::javaTimeNanos();
+  if (TeraHeapStatistics) {
+    _rstats.list_ns = list_end - list_start;
+    _rstats.start_pause_ns = _rstats.start_ns - list_start;
+  }
 
   _dual = true;
   _running = true;
@@ -619,6 +635,19 @@ void G1TeraTargets::start_rebuild() {
 }
 
 void G1TeraTargets::run_rebuild() {
+  // Outside the suspendible thread set: the expansion reads only the copy
+  // made in the pause, so a pause (also a Full GC) never waits for it. An
+  // abort meanwhile stops the task below at its start
+  if (!_abort) {
+    const jlong expand_start = TeraHeapStatistics ? os::javaTimeNanos() : 0;
+    G1TeraBackRefs::expand_chunks(_list, _chunks, _top_card);
+    if (TeraHeapStatistics) {
+      _rstats.expand_ns = os::javaTimeNanos() - expand_start;
+      Atomic::store(&_rstats.listed_cards, (size_t) _list->length());
+    }
+  }
+  _chunks->clear_and_deallocate();
+
   TeraHeap* const th = Universe::teraHeap();
   PSCardTable* const ct = G1CollectedHeap::heap()->th_card_table();
   const uint n_workers = _gang->total_workers();
@@ -658,13 +687,15 @@ void G1TeraTargets::swap() {
   _running = false;
   if (TeraHeapStatistics) {
     thlog_or_tty->print_cr("[SHRS][TARGET_REBUILD] | STATE = DONE | LISTED_CARDS = " SIZE_FORMAT
+                           " | LISTED_CHUNKS = " SIZE_FORMAT " | LIST_MS = %.3f | START_PAUSE_MS = %.3f | EXPAND_SORT_MS = %.3f"
                            " | REGION_SETS = " SIZE_FORMAT " | CARDS = " SIZE_FORMAT " | CLEANED = " SIZE_FORMAT
                            " | OLD_SLOTS = " SIZE_FORMAT " | RECORDED = " SIZE_FORMAT " | LABELED = " SIZE_FORMAT
                            " | FLUSHES = " SIZE_FORMAT " | BITS_BEFORE = " SIZE_FORMAT " | BITS_AFTER = " SIZE_FORMAT
                            " | SET_ENTRIES_BEFORE = " SIZE_FORMAT " | SET_ENTRIES_AFTER = " SIZE_FORMAT
                            " | THREADS = %u | CYCLES = %u | YIELDS = " SIZE_FORMAT
                            " | TIME_MS = %.3f | CPU_MS = %.3f",
-                           _rstats.listed_cards, _rstats.all_regions, _rstats.cards, _rstats.cleaned,
+                           _rstats.listed_cards, _rstats.listed_chunks, _rstats.list_ns / 1e6, _rstats.start_pause_ns / 1e6,
+                           _rstats.expand_ns / 1e6, _rstats.all_regions, _rstats.cards, _rstats.cleaned,
                            _rstats.old_slots, _rstats.recorded, _rstats.labeled, _rstats.flushes,
                            bits_before, bits_after, entries_before, entries_after,
                            _gang->total_workers(), _rebuild_cycles, _rstats.yields,

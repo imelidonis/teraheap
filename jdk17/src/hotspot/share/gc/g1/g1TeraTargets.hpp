@@ -92,6 +92,10 @@ private:
   static G1TeraTargetRebuildThread* _thread;
   static WorkGang*         _gang;
   static CardList*         _list;
+  // The Coarse chunks copied at the start, and the H2 top then: the rebuild
+  // thread expands them into _list before the scan
+  static CardList*         _chunks;
+  static uint32_t          _top_card;
   static volatile bool     _dual;
   static volatile bool     _running;
   static volatile bool     _done;
@@ -113,7 +117,8 @@ private:
 
   static void start_rebuild();
   static void swap();
-  // The rebuild thread: scan the listed cards
+  // The rebuild thread: expand the chunks copied at the start into cards,
+  // then scan the listed cards
   static void run_rebuild();
 
 public:

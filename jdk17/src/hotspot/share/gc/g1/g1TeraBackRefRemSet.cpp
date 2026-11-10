@@ -370,9 +370,11 @@ void G1TeraBackRefs::drop_next() {
   }
 }
 
-void G1TeraBackRefs::list_all_cards(GrowableArrayCHeap<uint32_t, mtGC>* out, GrowableArrayCHeap<uint, mtGC>* regions_form) {
+uint32_t G1TeraBackRefs::snapshot_all_sets(GrowableArrayCHeap<uint32_t, mtGC>* out,
+                                           GrowableArrayCHeap<uint32_t, mtGC>* chunks_out,
+                                           GrowableArrayCHeap<uint, mtGC>* regions_form) {
+  assert_at_safepoint();
   const uint32_t top_card = card_index((HeapWord*) Universe::teraHeap()->h2_top_addr()) + 1;
-  const uint32_t per_chunk = (uint32_t) 1 << G1TeraBackRefCardSet::chunk_card_shift;
   G1CollectedHeap* const g1h = G1CollectedHeap::heap();
   for (uint r = 0; r < _num_regions; r++) {
     const G1TeraBackRefCardSet* const set = _sets[r];
@@ -388,13 +390,11 @@ void G1TeraBackRefs::list_all_cards(GrowableArrayCHeap<uint32_t, mtGC>* out, Gro
         break;
       }
       case G1TeraBackRefCardSet::Coarse: {
-        const size_t chunks = set->bit_words() * BitsPerWord;
-        for (size_t c = 0; c < chunks; c++) {
-          if (set->chunk_is_set(c)) {
-            const uint32_t first = (uint32_t) (c << G1TeraBackRefCardSet::chunk_card_shift);
-            for (uint32_t k = first; k < first + per_chunk && k < top_card; k++) {
-              out->append(k);
-            }
+        // One word at a time: most words of a large H2 are zero
+        const uint64_t* const bits = set->bits();
+        for (size_t w = 0; w < set->bit_words(); w++) {
+          for (uint64_t word = bits[w]; word != 0; word &= word - 1) {
+            chunks_out->append((uint32_t) (w * BitsPerWord + count_trailing_zeros(word)));
           }
         }
         break;
@@ -402,6 +402,20 @@ void G1TeraBackRefs::list_all_cards(GrowableArrayCHeap<uint32_t, mtGC>* out, Gro
       case G1TeraBackRefCardSet::Regions:
         regions_form->append(r);
         break;
+    }
+  }
+  return top_card;
+}
+
+void G1TeraBackRefs::expand_chunks(GrowableArrayCHeap<uint32_t, mtGC>* out,
+                                   GrowableArrayCHeap<uint32_t, mtGC>* chunks, uint32_t top_card) {
+  // Sets of different regions often share chunks: expand each one once
+  G1TeraBackRefScan::sort_unique(chunks);
+  const uint32_t per_chunk = (uint32_t) 1 << G1TeraBackRefCardSet::chunk_card_shift;
+  for (int i = 0; i < chunks->length(); i++) {
+    const uint32_t first = chunks->at(i) << G1TeraBackRefCardSet::chunk_card_shift;
+    for (uint32_t k = first; k < first + per_chunk && k < top_card; k++) {
+      out->append(k);
     }
   }
   G1TeraBackRefScan::sort_unique(out);

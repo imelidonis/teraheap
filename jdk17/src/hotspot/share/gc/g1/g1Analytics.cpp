@@ -139,6 +139,15 @@ G1Analytics::G1Analytics(const G1Predictions* predictor) :
   _young_other_cost_per_region_ms_seq->add(young_other_cost_per_region_ms_defaults[index]);
   _non_young_other_cost_per_region_ms_seq->add(non_young_other_cost_per_region_ms_defaults[index]);
 
+#ifdef TERA_CARDS
+  // The H2 scan costs start from values measured on HBase, so that an old
+  // region with a large back-reference set is not predicted free before the
+  // first sample. A card of the walk is mostly in memory; a set entry
+  // often faults in a cold H2 page
+  _h2_scan_cost_per_card_ms_seq->add(0.001);
+  _h2_set_scan_cost_per_entry_ms_seq->add(0.003);
+#endif
+
   // start conservatively (around 50ms is about right)
   _concurrent_mark_remark_times_ms->add(0.05);
   _concurrent_mark_cleanup_times_ms->add(0.20);
@@ -333,9 +342,7 @@ double G1Analytics::predict_h2_scan_time_ms(size_t scanned_cards) const {
 }
 
 double G1Analytics::predict_h2_set_scan_time_ms(size_t set_entries) const {
-  TruncatedSeq const* seq = _h2_set_scan_cost_per_entry_ms_seq->num() > 0 ? _h2_set_scan_cost_per_entry_ms_seq
-                                                                            : _h2_scan_cost_per_card_ms_seq;
-  return set_entries * predict_zero_bounded(seq);
+  return set_entries * predict_zero_bounded(_h2_set_scan_cost_per_entry_ms_seq);
 }
 
 size_t G1Analytics::predict_h2_walk_scanned_cards(bool for_young_gc, bool full_walk, size_t fallback) const {

@@ -1470,7 +1470,7 @@ size_t G1TeraBackRefScan::scan(H2ToH1Closure* cl, uint worker_id) {
       // young now is scanned: another worker may have tagged it young while
       // scanning an object that reaches into it, and only that object is
       // known to be scanned. A slot scanned twice is handled (Full GC:
-      // h2_dedup_adjust_stacks(); evacuation: the slot is updated once)
+      // h2_sort_adjust_slots(); evacuation: the slot is updated once)
       if (!card_is_listed_and_unclean(ct, cards[i])) {
         skipped++;
         i++;

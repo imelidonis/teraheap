@@ -49,6 +49,7 @@
 #include "logging/log.hpp"
 #include "runtime/biasedLocking.hpp"
 #include "runtime/handles.inline.hpp"
+#include "runtime/os.hpp"
 #include "utilities/debug.hpp"
 
 bool G1FullGCSubjectToDiscoveryClosure::do_object_b(oop p) {
@@ -139,7 +140,8 @@ G1FullCollector::G1FullCollector(G1CollectedHeap* heap,
     _h2_use_sets(false),
     _h2_pinned(NULL),
     _h2_pinned_list(NULL),
-    _h2_target_objects(0) {
+    _h2_target_objects(0),
+    _h2_sort_ms(0.0) {
   assert(SafepointSynchronize::is_at_safepoint(), "must be at a safepoint");
 
   _preserved_marks_set.init(_num_workers);
@@ -469,6 +471,14 @@ void G1FullCollector::phase1_mark_live_objects() {
     }
     #endif // DEBUG
 
+#ifdef TERA_CARDS
+    // TeraFullGCRandomFaults: the cards to scan and the slots to adjust
+    // are scattered over H2; a fault reads only its page until phase 3 ends
+    if (_h2_use_sets && TeraFullGCRandomFaults) {
+      Universe::teraHeap()->h2_fgc_random_faults_begin();
+    }
+#endif
+
     // Find Backward References.
     _heap->tera_scan_cards();
 
@@ -484,7 +494,11 @@ void G1FullCollector::phase1_mark_live_objects() {
   // on a dirty or young card and on a listed card); it must be adjusted once
   size_t h2_dup_slots = 0;
   if (_h2_use_sets) {
-    h2_dup_slots = Universe::teraHeap()->h2_dedup_adjust_stacks();
+    const jlong t0 = TeraHeapStatistics ? os::javaTimeNanos() : 0;
+    h2_dup_slots = Universe::teraHeap()->h2_sort_adjust_slots();
+    if (TeraHeapStatistics) {
+      _h2_sort_ms = (os::javaTimeNanos() - t0) / (double) NANOSECS_PER_MILLISEC;
+    }
   }
 #endif
 
@@ -563,6 +577,28 @@ void G1FullCollector::phase3_adjust_pointers() {
 
   G1FullGCAdjustTask task(this);
   run_task(&task);
+
+#ifdef TERA_CARDS
+  if (EnableTeraHeap) {
+    TeraHeap* const th = Universe::teraHeap();
+    th->h2_fgc_random_faults_end();
+    if (th->h2_has_adjust_slots()) {
+      if (TeraHeapStatistics) {
+        double max_ms = 0.0, sum_ms = 0.0;
+        for (uint w = 0; w < workers(); w++) {
+          max_ms = MAX2(max_ms, th->h2_adjust_ms(w));
+          sum_ms += th->h2_adjust_ms(w);
+        }
+        thlog_or_tty->print_cr("[FULL_SETS][ADJUST] | SLOTS = " SIZE_FORMAT " | CHUNKS = " SIZE_FORMAT
+                               " | SORT_MS = %.3f | MAX_WORKER_MS = %.3f | SUM_WORKER_MS = %.3f"
+                               " | RANDOM_FAULTS = %s",
+                               th->h2_adjust_slots(), th->h2_adjust_chunks(), _h2_sort_ms,
+                               max_ms, sum_ms, TeraFullGCRandomFaults ? "on" : "off");
+      }
+      th->h2_free_adjust_slots();
+    }
+  }
+#endif
 }
 
 void G1FullCollector::phase4_do_compaction() {

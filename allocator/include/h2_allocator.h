@@ -241,6 +241,10 @@ H2_API void h2_fsync(void);
 H2_API void h2_enable_seq(void);
 H2_API void h2_enable_rand(void);
 
+/* madvise(MADV_RANDOM) the H2 range: a fault reads only its page, with no
+ * readahead. h2_enable_rand() (MADV_NORMAL) restores the default */
+H2_API void h2_enable_random_faults(void);
+
 /* FastMap hybrid version: serve faults with regular or huge pages */
 H2_API void h2_enable_regular_flts(void);
 H2_API void h2_enable_huge_flts(void);

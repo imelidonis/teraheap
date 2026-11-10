@@ -1096,6 +1096,11 @@ const intx ObjectAlignmentInBytes = 8;
           "H2")                                                             \
           range(0, 100)                                                     \
                                                                             \
+  product(bool, TeraFullGCRandomFaults, true,                              \
+          "With TeraFullGCUseBackRefSets, a Full GC turns off the kernel " \
+          "readahead on H2 while it scans the cards and adjusts the slots " \
+          "(phases 1 to 3): a fault reads only its page")                   \
+                                                                            \
   product(uintx, TeraH2TargetRebuildCycles, 8,                              \
           "With TeraH2TargetBitmap, rebuild the target bitmap and the "     \
           "back-reference sets concurrently every this many concurrent "    \

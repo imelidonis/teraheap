@@ -83,6 +83,7 @@ class G1FullCollector : StackObj {
   bool*                            _h2_pinned;
   GrowableArrayCHeap<uint, mtGC>*  _h2_pinned_list;
   volatile size_t                  _h2_target_objects;   // marked from the target bitmap
+  double                           _h2_sort_ms;          // TeraHeapStatistics: h2_sort_adjust_slots()
 
 public:
   G1FullCollector(G1CollectedHeap* heap,

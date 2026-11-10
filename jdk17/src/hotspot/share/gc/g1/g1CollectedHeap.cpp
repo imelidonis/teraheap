@@ -54,6 +54,7 @@
 #include "gc/g1/g1ParallelCleaning.hpp"
 #include "gc/g1/g1ParScanThreadState.inline.hpp"
 #include "gc/g1/g1PeriodicGCTask.hpp"
+#include "gc/g1/g1TeraOccupancyGC.hpp"
 #include "gc/g1/g1Policy.hpp"
 #include "gc/g1/g1RedirtyCardsQueue.hpp"
 #include "gc/g1/g1RegionToSpaceMapper.hpp"
@@ -1997,6 +1998,11 @@ jint G1CollectedHeap::initialize() {
   _periodic_gc_task = new G1PeriodicGCTask("Periodic GC Task");
   _service_thread->register_task(_periodic_gc_task);
 
+  // The Full GC of a heap that stays full (TeraFullGCOccupancyPercent)
+  if (TeraFullGCOccupancyPercent > 0) {
+    G1TeraOccupancyGC::initialize(_service_thread);
+  }
+
   {
     G1DirtyCardQueueSet& dcqs = G1BarrierSet::dirty_card_queue_set();
     dcqs.set_process_cards_threshold(concurrent_refine()->yellow_zone());
@@ -3578,6 +3584,12 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
     print_heap_after_gc();
     print_heap_regions();
     trace_heap_after_gc(_gc_tracer_stw);
+
+    // An old generation that stays full after a mixed GC cycle: request a
+    // Full GC
+    if (TeraFullGCOccupancyPercent > 0) {
+      G1TeraOccupancyGC::check_after_pause(this, true /* young_pause */);
+    }
 
     // We must call G1MonitoringSupport::update_sizes() in the same scoping level
     // as an active TraceMemoryManagerStats object (i.e. before the destructor for the

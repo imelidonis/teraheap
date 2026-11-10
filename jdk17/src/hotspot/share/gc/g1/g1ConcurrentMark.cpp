@@ -74,6 +74,7 @@
 #include "utilities/formatBuffer.hpp"
 #include "utilities/growableArray.hpp"
 #include "gc/g1/g1TeraH2RootScan.hpp"
+#include "gc/g1/g1TeraOccupancyGC.hpp"
 
 bool G1CMBitMapClosure::do_addr(HeapWord* const addr) {
   assert(addr < _cm->finger(), "invariant");
@@ -1435,6 +1436,12 @@ void G1ConcurrentMark::cleanup() {
   {
     GCTraceTime(Debug, gc, phases) debug("Finalize Concurrent Mark Cleanup", _gc_timer_cm);
     policy->record_concurrent_mark_cleanup_end(needs_remembered_set_rebuild());
+  }
+
+  // A cycle without mixed GCs that left the old generation full: request a
+  // Full GC
+  if (TeraFullGCOccupancyPercent > 0) {
+    G1TeraOccupancyGC::check_after_pause(_g1h, false /* young_pause */);
   }
 }
 

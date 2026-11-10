@@ -75,6 +75,7 @@ class GCCause : public AllStatic {
     _g1_humongous_allocation,
     _g1_periodic_collection,
     _g1_preventive_collection,
+    _tera_occupancy_full_gc,
 
     _dcmd_gc_run,
 

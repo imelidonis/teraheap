@@ -1086,6 +1086,20 @@ const intx ObjectAlignmentInBytes = 8;
           "With TeraMixedDeferExpensiveRegions, the predicted H2 set-scan " \
           "time above which a region is deferred. 0: MaxGCPauseMillis")     \
                                                                             \
+  product(uintx, TeraFullGCOccupancyPercent, 0,                             \
+          "G1: start a Full GC when, at the end of a mixed GC cycle, the "  \
+          "old generation (old and humongous regions) is at least this "    \
+          "percent of its capacity: the maximum heap minus the minimum "    \
+          "young generation. 0: off")                                       \
+          range(0, 100)                                                     \
+                                                                            \
+  product(uintx, TeraFullGCMinIntervalSec, 300,                             \
+          "With TeraFullGCOccupancyPercent, the seconds after a Full GC "   \
+          "it started before it may start the next one. The wait doubles "  \
+          "after a Full GC that frees less than 10 percent of the heap "    \
+          "from the old generation")                                        \
+          range(1, max_uintx)                                               \
+                                                                            \
   product(bool, TeraH2TargetBitmap, false,                                  \
           "Keep a bitmap of the old objects H2 slots point to, one bit "    \
           "per 512 bytes of the heap. The concurrent-start pause marks "    \

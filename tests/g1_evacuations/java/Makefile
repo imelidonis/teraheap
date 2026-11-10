@@ -28,7 +28,8 @@ TARGET = $(addprefix bin/, \
 				 Test_H2_FreePath_CM_YoungStorm_Max_Frees.class Test_H2_FreePath_CM_YoungStorm_EdgeStress.class \
 				 Test_H2_HumongousBackRefsStress.class Test_TeraHeap_API.class \
 				 Test_H2_BackRefSets.class Test_H2_GroupFreePath.class \
-				 Test_H2_FullGCSets.class Test_H2_MixedDeferExpensive.class)
+				 Test_H2_FullGCSets.class Test_H2_MixedDeferExpensive.class \
+				 Test_H2_OccupancyFullGC.class)
 
 .PHONY: header
 	   

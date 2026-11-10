@@ -554,6 +554,8 @@ public:
   void decide_on_conc_mark_initiation();
 
   size_t young_list_target_length() const { return _young_list_target_length; }
+  // The minimum young generation length of G1 (G1NewSizePercent)
+  uint min_young_length() const { return _young_gen_sizer.min_desired_young_length(); }
 
   bool should_allocate_mutator_region() const;
 

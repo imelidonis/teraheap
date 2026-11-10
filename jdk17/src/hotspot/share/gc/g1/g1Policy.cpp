@@ -38,6 +38,7 @@
 #include "gc/g1/g1GCPhaseTimes.hpp"
 #include "gc/g1/g1Policy.hpp"
 #include "gc/g1/g1SurvivorRegions.hpp"
+#include "gc/g1/g1TeraOccupancyGC.hpp"
 #include "gc/g1/g1YoungGenSizer.hpp"
 #include "gc/g1/heapRegion.inline.hpp"
 #include "gc/g1/heapRegionRemSet.hpp"
@@ -723,6 +724,9 @@ void G1Policy::record_collection_pause_end(double pause_time_ms, bool concurrent
     if (!next_gc_should_be_mixed("continue mixed GCs",
                                  "do not continue mixed GCs")) {
       collector_state()->set_in_young_only_phase(true);
+      if (TeraFullGCOccupancyPercent > 0) {
+        G1TeraOccupancyGC::note_mixed_end();
+      }
 
       clear_collection_set_candidates();
       maybe_start_marking();
@@ -1589,6 +1593,9 @@ void G1Policy::record_concurrent_mark_cleanup_end(bool has_rebuilt_remembered_se
   if (!mixed_gc_pending) {
     clear_collection_set_candidates();
     abort_time_to_mixed_tracking();
+    if (TeraFullGCOccupancyPercent > 0) {
+      G1TeraOccupancyGC::note_cleanup_no_mixed();
+    }
   }
   collector_state()->set_in_young_gc_before_mixed(mixed_gc_pending);
   collector_state()->set_mark_or_rebuild_in_progress(false);

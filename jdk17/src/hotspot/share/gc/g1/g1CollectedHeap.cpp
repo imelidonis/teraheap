@@ -2549,11 +2549,27 @@ void G1CollectedHeap::tera_scan_cards() {
                                             collection_set()->optional_region_length());
   ScanH2CardTable scan_h2(&per_thread_states, num_workers);
 
+  // TeraFullGCUseBackRefSets: the walk visits only the dirty and young
+  // cards; the listed old cards of the sets are scanned after it (never at
+  // the same time: see ScanH2BackRefSetsTask)
+  ScanH2BackRefSetsTask scan_sets(&per_thread_states);
+  const bool sets = G1TeraBackRefScan::is_active();
+  assert(!sets || collector_state()->in_full_gc(), "the Full GC listed the cards");
+
   if (TeraHeapStatistics) {
     Tickspan task_time = run_task_timed(&scan_h2);
+    if (sets) {
+      task_time += run_task_timed(&scan_sets);
+    }
     Universe::teraHeap()->get_tera_stats()->record_h2_scan_time( (task_time.seconds() * 1000.0) );
   } else {
     workers()->run_task(&scan_h2);
+    if (sets) {
+      workers()->run_task(&scan_sets);
+    }
+  }
+  if (sets) {
+    G1TeraBackRefScan::end_pause();
   }
 
   per_thread_states.flush();

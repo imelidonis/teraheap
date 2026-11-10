@@ -1082,6 +1082,20 @@ const intx ObjectAlignmentInBytes = 8;
           "TeraBackRefRemSet; turns off TeraBackRefRootScan and "           \
           "TeraConcurrentH2RootScan")                                       \
                                                                             \
+  product(bool, TeraFullGCUseBackRefSets, false,                            \
+          "With TeraH2TargetBitmap and complete back-reference sets, a "    \
+          "Full GC scans only the dirty and young H2 cards and the cards " \
+          "of the sets, not all of H2. It keeps in place the old regions " \
+          "whose set covers much of H2 (TeraFullGCPinSetPercent) and "     \
+          "marks their H2 targets from the target bitmap")                  \
+                                                                            \
+  product(uintx, TeraFullGCPinSetPercent, 10,                               \
+          "With TeraFullGCUseBackRefSets, a Full GC keeps in place an old " \
+          "region whose back-reference set is of the form Regions, or of " \
+          "the form Coarse and covers more than this percent of the used " \
+          "H2")                                                             \
+          range(0, 100)                                                     \
+                                                                            \
   product(uintx, TeraH2TargetRebuildCycles, 8,                              \
           "With TeraH2TargetBitmap, rebuild the target bitmap and the "     \
           "back-reference sets concurrently every this many concurrent "    \

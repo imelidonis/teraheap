@@ -9,7 +9,9 @@
 #include "runtime/mutexLocker.hpp"
 #include "runtime/os.hpp"
 #include "logging/log.hpp"
+#include "utilities/growableArray.hpp"
 #include "utilities/powerOfTwo.hpp"
+#include "utilities/quickSort.hpp"
 
 
 char *TeraHeap::_start_addr = NULL;
@@ -206,6 +208,32 @@ void TeraHeap::h2_clear_fgc_stacks() {
     _fgc_stacks[i].adjust.clear(true);
     _fgc_stacks[i].humongous.clear(true);
   }
+}
+
+size_t TeraHeap::h2_dedup_adjust_stacks() {
+  const uint n = h2_num_fgc_stacks();
+  GrowableArrayCHeap<oop*, mtGC> all(0);
+  for (uint i = 0; i < n; i++) {
+    Stack<oop *, mtGC>& s = _fgc_stacks[i].adjust;
+    while (!s.is_empty()) {
+      all.append(s.pop());
+    }
+  }
+  const int total = all.length();
+  if (total > 1) {
+    QuickSort::sort(all.adr_at(0), (size_t) total,
+                    [](oop* x, oop* y) { return x < y ? -1 : (x > y ? 1 : 0); }, false);
+  }
+  // Unique, spread over the stacks
+  int kept = 0;
+  for (int i = 0; i < total; i++) {
+    if (i > 0 && all.at(i) == all.at(i - 1)) {
+      continue;
+    }
+    _fgc_stacks[kept % n].adjust.push(all.at(i));
+    kept++;
+  }
+  return (size_t) (total - kept);
 }
 
 bool TeraHeap::h2_fgc_stacks_empty() {

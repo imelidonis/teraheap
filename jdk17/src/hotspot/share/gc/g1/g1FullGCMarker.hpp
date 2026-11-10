@@ -106,6 +106,9 @@ public:
   // TeraHeap: label the H1 object of backward reference *p for H2 (unless
   // it is labeled or metadata), mark it live and count its H2 live words
   inline void h2_mark_back_ref_target(oop* p, uint64_t label);
+  // TeraHeap (TeraFullGCUseBackRefSets): mark an H2 target found in the
+  // target bitmap, keeping its label (set when its slot was recorded)
+  inline void h2_mark_target(oop obj);
   inline void follow_klass(Klass* k);
   inline void follow_cld(ClassLoaderData* cld);
 

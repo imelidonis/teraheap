@@ -184,6 +184,13 @@ public:
   // True if all Full GC stacks are empty
   bool h2_fgc_stacks_empty();
 
+  // Drop the duplicate slots of the adjust stacks: a slot must be adjusted
+  // once. A Full GC that scans the back-reference sets
+  // (TeraFullGCUseBackRefSets) may push a slot twice: the walk and the
+  // set scan, or two set-scan workers, scan a whole object that lies on
+  // cards of both. Returns the number of slots dropped
+  size_t h2_dedup_adjust_stacks();
+
   // Give advise to kernel to expect page references in random order
   void h2_enable_rand_faults();
 

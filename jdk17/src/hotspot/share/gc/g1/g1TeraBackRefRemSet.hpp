@@ -290,8 +290,17 @@ public:
   static void merge_buffers(WorkGang* workers);
   // Full GC: empty the sets; they are not valid until the next
   // concurrent-start pause. With TeraH2TargetBitmap, the Full GC records
-  // the slots instead (begin_full_gc() .. end_full_gc())
-  static void invalidate();
+  // the slots instead (begin_full_gc() .. end_full_gc()). With 'keep'
+  // (TeraFullGCUseBackRefSets, indexed by region), the sets and target
+  // bits of the regions it marks are kept: the Full GC does not move them
+  static void invalidate(const bool* keep = NULL);
+
+  // Full GC with TeraFullGCUseBackRefSets, while the sets are complete:
+  // mark in 'pinned' (indexed by region) the old regions the Full GC keeps
+  // in place, those whose set is of the form Regions, or of the form
+  // Coarse and covers more than TeraFullGCPinSetPercent of the used H2;
+  // append them to 'list'
+  static void full_gc_pin_regions(bool* pinned, GrowableArrayCHeap<uint, mtGC>* list);
 
   // Full GC with TeraH2TargetBitmap. begin_full_gc(): after
   // invalidate(), before pointer adjustment. record_full_gc(): GC worker
@@ -473,6 +482,14 @@ public:
   static void list_roots();
   // This concurrent-start pause listed the roots
   static bool has_roots() { return _roots; }
+  // Full GC with TeraFullGCUseBackRefSets: at its start, before the sets
+  // are emptied, when they are complete. Lists the old cards of the sets
+  // of the old regions that 'pinned' (indexed by region) does not mark,
+  // and makes the scan active: the Full GC card walk then visits only the
+  // dirty and young cards, and scan() the listed ones. end_pause() ends it
+  static void list_full_gc(const bool* pinned);
+  // The cards the last list_full_gc() or mixed GC listed
+  static size_t initial_cards() { return _initial_cards; }
   // Mark the objects of the regions whose set is of the form Regions that the last
   // marking found live. In the concurrent-start pause, after the next
   // TAMS are set

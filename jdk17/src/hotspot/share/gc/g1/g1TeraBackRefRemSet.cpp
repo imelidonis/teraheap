@@ -485,11 +485,40 @@ void G1TeraBackRefs::begin_pause(bool concurrent_start, bool mixed) {
   }
 }
 
-void G1TeraBackRefs::invalidate() {
+void G1TeraBackRefs::full_gc_pin_regions(bool* pinned, GrowableArrayCHeap<uint, mtGC>* list) {
+  assert_at_safepoint();
+  assert(_complete, "only while the sets hold every slot");
+  update_used_h2();
+  const size_t used_chunks = MAX2(_used_chunks, (size_t) 1);
+  G1CollectedHeap* const g1h = G1CollectedHeap::heap();
+  for (uint r = 0; r < _num_regions; r++) {
+    const G1TeraBackRefCardSet* const set = _sets[r];
+    if (set == NULL || !g1h->region_at(r)->is_old()) {
+      continue;
+    }
+    if (set->form() == G1TeraBackRefCardSet::Regions ||
+        (set->form() == G1TeraBackRefCardSet::Coarse &&
+         set->chunk_count() * 100 > (size_t) TeraFullGCPinSetPercent * used_chunks)) {
+      pinned[r] = true;
+      list->append(r);
+    }
+  }
+}
+
+void G1TeraBackRefs::invalidate(const bool* keep) {
   assert(_enabled, "only with TeraBackRefRemSet");
-  clear_all();
+  if (keep == NULL) {
+    clear_all();
+  } else {
+    for (uint r = 0; r < _num_regions; r++) {
+      if (!keep[r]) {
+        clear_region(r);
+      }
+    }
+  }
   if (G1TeraTargets::is_enabled()) {
-    G1TeraTargets::clear_all();
+    // Also drops a rebuild and its next sets
+    G1TeraTargets::clear_all(keep);
   }
   for (uint b = 0; b < _num_buffers; b++) {
     _buffers[b]->clear_and_deallocate();
@@ -1018,6 +1047,11 @@ static HeapWord* card_addr(uint32_t card) {
   return (HeapWord*) (Universe::teraHeap()->h2_start_addr() + ((size_t) card << TERA_CARD_SIZE));
 }
 
+// The set scan: a listed card that is not clean
+static bool card_is_listed_and_unclean(PSCardTable* ct, uint32_t card) {
+  return !PSCardTable::card_is_clean(*ct->byte_for(card_addr(card)));
+}
+
 static bool card_is_old(PSCardTable* ct, uint32_t card) {
   return PSCardTable::card_is_oldgen(*ct->byte_for(card_addr(card)));
 }
@@ -1064,6 +1098,7 @@ class G1TeraBackRefListClosure : public HeapRegionClosure {
   const GrowableArrayCHeap<uint32_t, mtGC>* const _done;
   GrowableArrayCHeap<uint32_t, mtGC>* const _out;
   GrowableArrayCHeap<uint, mtGC>* const _all;
+  const bool* const _skip;      // regions not to list (Full GC), or NULL
   size_t _entries;              // summed set sizes, as set_card_count counts them
 
   void add(uint32_t card) {
@@ -1077,15 +1112,17 @@ public:
   G1TeraBackRefListClosure(uint from, PSCardTable* ct, uint32_t top_card,
                            const GrowableArrayCHeap<uint32_t, mtGC>* done,
                            GrowableArrayCHeap<uint32_t, mtGC>* out,
-                           GrowableArrayCHeap<uint, mtGC>* all = NULL) :
-    _from(from), _index(0), _ct(ct), _top_card(top_card), _done(done), _out(out), _all(all), _entries(0) { }
+                           GrowableArrayCHeap<uint, mtGC>* all = NULL,
+                           const bool* skip = NULL) :
+    _from(from), _index(0), _ct(ct), _top_card(top_card), _done(done), _out(out), _all(all),
+    _skip(skip), _entries(0) { }
 
   uint count() const { return _index; }
   size_t entries() const { return _entries; }
 
   bool do_heap_region(HeapRegion* hr) {
     const uint i = _index++;
-    if (i < _from || !hr->is_old()) {
+    if (i < _from || !hr->is_old() || (_skip != NULL && _skip[hr->hrm_index()])) {
       return false;
     }
     const G1TeraBackRefCardSet* const set = G1TeraBackRefs::set_or_null(hr->hrm_index());
@@ -1248,6 +1285,44 @@ void G1TeraBackRefScan::list_roots() {
   }
 }
 
+void G1TeraBackRefScan::list_full_gc(const bool* pinned) {
+  assert_at_safepoint();
+  assert(G1TeraBackRefs::is_complete(), "only when the sets hold every slot");
+  const Ticks start = TeraHeapStatistics ? Ticks::now() : Ticks();
+  if (_todo == NULL) {
+    _todo = new CardList(0);
+    _done = new CardList(0);
+  }
+  if (_all_regions == NULL) {
+    _all_regions = new GrowableArrayCHeap<uint, mtGC>(0);
+  }
+  _todo->trunc_to(0);
+  _done->trunc_to(0);
+  _all_regions->trunc_to(0);
+
+  // Only the cards that are old now: a dirty or young card is scanned by
+  // the card walk, which runs first, so no card is scanned twice
+  _h2_top = (HeapWord*) Universe::teraHeap()->h2_top_addr();
+  const uint32_t top_card = G1TeraBackRefs::card_index(_h2_top) + 1;
+  G1TeraBackRefListClosure cl(0, G1CollectedHeap::heap()->th_card_table(), top_card, _done, _todo,
+                              _all_regions, pinned);
+  G1CollectedHeap::heap()->heap_region_iterate(&cl);
+  // Every set of the form Regions is pinned
+  assert(_all_regions->is_empty(), "a set of the form Regions was not pinned");
+  _listed_entries = cl.entries();
+  sort_unique(_todo);
+  _next = 0;
+  _cset_listed = 0;
+  _initial_cards = (size_t) _todo->length();
+  _optional_cards = 0;
+  _mode = "FULL";
+  _active = true;
+
+  if (TeraHeapStatistics) {
+    _list_ms = (Ticks::now() - start).seconds() * 1000.0;
+  }
+}
+
 void G1TeraBackRefScan::release_concurrent_roots() {
   if (_conc_roots != NULL) {
     delete _conc_roots;
@@ -1390,16 +1465,20 @@ size_t G1TeraBackRefScan::scan(H2ToH1Closure* cl, uint worker_id) {
 
     int i = i0;
     while (i < i1) {
-      // A card the walk re-tagged (it was dirty or young) or that holds
-      // no back reference any more is not old now: skip it
-      if (!card_is_old(ct, cards[i])) {
+      // A clean card holds no back reference any more (the walk scanned
+      // it as part of an object that covers it): skip it. A card that is
+      // young now is scanned: another worker may have tagged it young while
+      // scanning an object that reaches into it, and only that object is
+      // known to be scanned. A slot scanned twice is handled (Full GC:
+      // h2_dedup_adjust_stacks(); evacuation: the slot is updated once)
+      if (!card_is_listed_and_unclean(ct, cards[i])) {
         skipped++;
         i++;
         continue;
       }
-      // A run of cards next to each other, all old, in one H2 region
+      // A run of cards next to each other, not clean, in one H2 region
       int j = i + 1;
-      while (j < i1 && cards[j] == cards[j - 1] + 1 && cards[j] % stripe != 0 && card_is_old(ct, cards[j])) {
+      while (j < i1 && cards[j] == cards[j - 1] + 1 && cards[j] % stripe != 0 && card_is_listed_and_unclean(ct, cards[j])) {
         j++;
       }
       HeapWord* const run_start = card_addr(cards[i]);

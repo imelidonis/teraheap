@@ -135,7 +135,11 @@ G1FullCollector::G1FullCollector(G1CollectedHeap* heap,
     _is_alive_mutator(heap->ref_processor_stw(), &_is_alive),
     _always_subject_to_discovery(),
     _is_subject_mutator(heap->ref_processor_stw(), &_always_subject_to_discovery),
-    _region_attr_table() {
+    _region_attr_table(),
+    _h2_use_sets(false),
+    _h2_pinned(NULL),
+    _h2_pinned_list(NULL),
+    _h2_target_objects(0) {
   assert(SafepointSynchronize::is_at_safepoint(), "must be at a safepoint");
 
   _preserved_marks_set.init(_num_workers);
@@ -164,6 +168,10 @@ G1FullCollector::~G1FullCollector() {
   FREE_C_HEAP_ARRAY(G1FullGCMarker*, _markers);
   FREE_C_HEAP_ARRAY(G1FullGCCompactionPoint*, _compaction_points);
   FREE_C_HEAP_ARRAY(G1RegionMarkStats, _live_stats);
+  if (_h2_pinned != NULL) {
+    FREE_C_HEAP_ARRAY(bool, _h2_pinned);
+    delete _h2_pinned_list;
+  }
 }
 
 class PrepareRegionsClosure : public HeapRegionClosure {
@@ -237,9 +245,30 @@ void G1FullCollector::prepare_collection() {
   // Full GC moves the old objects: the H2 back-reference sets are empty
   // and not valid until the next concurrent-start pause. With the target
   // bitmap, this Full GC records every H2 -> H1 slot as it adjusts it, and
-  // the sets and the bitmap are complete after it
+  // the sets and the bitmap are complete after it.
+  //
+  // TeraFullGCUseBackRefSets, when the sets are complete: the Full GC does
+  // not scan all of H2. It keeps in place the old regions whose set covers
+  // much of H2 (pinned: their objects, labeled ones included, do not move,
+  // so the H2 slots into them stay right, and their sets and bits are
+  // kept), lists the old cards of the other sets before emptying them, and
+  // marks the targets in pinned regions from the target bitmap. Every H2
+  // slot into an old region is on a card of the region's set; slots into
+  // young and humongous objects are on young cards, which the walk scans
   if (G1TeraBackRefs::is_enabled()) {
-    G1TeraBackRefs::invalidate();
+    _h2_use_sets = TeraFullGCUseBackRefSets && G1TeraTargets::is_enabled() &&
+                   G1TeraBackRefs::is_complete() && !Universe::teraHeap()->h2_is_empty();
+    if (_h2_use_sets) {
+      const uint n = _heap->max_reserved_regions();
+      _h2_pinned = NEW_C_HEAP_ARRAY(bool, n, mtGC);
+      memset(_h2_pinned, 0, n * sizeof(bool));
+      _h2_pinned_list = new GrowableArrayCHeap<uint, mtGC>(0);
+      G1TeraBackRefs::full_gc_pin_regions(_h2_pinned, _h2_pinned_list);
+      G1TeraBackRefScan::list_full_gc(_h2_pinned);
+      G1TeraBackRefs::invalidate(_h2_pinned);
+    } else {
+      G1TeraBackRefs::invalidate();
+    }
     if (G1TeraTargets::is_enabled()) {
       G1TeraBackRefs::begin_full_gc();
     }
@@ -271,6 +300,22 @@ void G1FullCollector::collect() {
   deactivate_derived_pointers();
 
   phase2_prepare_compaction();
+
+#ifdef TERA_CARDS
+  // TeraFullGCUseBackRefSets: a pinned region with no live object is
+  // compacted after all; its kept set and bits are dropped (the slots into
+  // its new contents are recorded as they are adjusted)
+  if (_h2_use_sets) {
+    for (int i = 0; i < _h2_pinned_list->length(); i++) {
+      const uint r = _h2_pinned_list->at(i);
+      if (!is_skip_compacting(r)) {
+        _h2_pinned[r] = false;
+        G1TeraBackRefs::clear_region(r);
+        G1TeraTargets::clear_region(_heap->region_at(r));
+      }
+    }
+  }
+#endif
 
   if (EnableTeraHeap)
     Universe::teraHeap()->update_allocator_state();
@@ -434,11 +479,29 @@ void G1FullCollector::phase1_mark_live_objects() {
     #endif // DEBUG
   }
 
+#ifdef TERA_CARDS
+  // TeraFullGCUseBackRefSets: a slot may have been pushed twice (an object
+  // on a dirty or young card and on a listed card); it must be adjusted once
+  size_t h2_dup_slots = 0;
+  if (_h2_use_sets) {
+    h2_dup_slots = Universe::teraHeap()->h2_dedup_adjust_stacks();
+  }
+#endif
+
   {
     // Do the actual marking.
     G1FullGCMarkTask marking_task(this);
     run_task(&marking_task);
   }
+
+#ifdef TERA_CARDS
+  if (_h2_use_sets && TeraHeapStatistics) {
+    thlog_or_tty->print_cr("[FULL_SETS] | PINNED_REGIONS = %d | LISTED_CARDS = " SIZE_FORMAT
+                           " | TARGET_OBJECTS = " SIZE_FORMAT " | DUPLICATE_SLOTS = " SIZE_FORMAT,
+                           _h2_pinned_list->length(), G1TeraBackRefScan::initial_cards(),
+                           _h2_target_objects, h2_dup_slots);
+  }
+#endif
 
   {
     uint old_active_mt_degree = reference_processor()->num_queues();

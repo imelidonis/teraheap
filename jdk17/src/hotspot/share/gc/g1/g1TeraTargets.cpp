@@ -154,9 +154,53 @@ void G1TeraTargets::clear_region(HeapRegion* hr) {
   }
 }
 
-void G1TeraTargets::clear_all() {
+size_t G1TeraTargets::iterate_targets(HeapRegion* hr, ObjectClosure* cl) {
   assert_at_safepoint();
-  _bits->clear();
+  assert(hr->is_old(), "region %u is not old", hr->hrm_index());
+  G1CollectedHeap* const g1h = G1CollectedHeap::heap();
+  HeapWord* const limit = hr->top();
+  if (limit <= hr->bottom()) {
+    return 0;
+  }
+  size_t visited = 0;
+  const BitMap::idx_t end = index(limit - 1) + 1;
+  for (BitMap::idx_t i = _bits->get_next_one_offset(index(hr->bottom()), end);
+       i < end;
+       i = _bits->get_next_one_offset(i + 1, end)) {
+    HeapWord* const cs = chunk_start(i);
+    HeapWord* const ce = MIN2(cs + chunk_words, limit);
+    // The objects that start in the chunk; the one that starts before it
+    // has its own bit if it is a target
+    HeapWord* p = hr->block_start(cs);
+    while (p < ce) {
+      const size_t size = hr->block_size(p);
+      if (p >= cs && hr->block_is_obj(p)) {
+        const oop obj = cast_to_oop(p);
+        if (!g1h->is_obj_dead(obj, hr)) {
+          cl->do_object(obj);
+          visited++;
+        }
+      }
+      p += size;
+    }
+  }
+  return visited;
+}
+
+void G1TeraTargets::clear_all(const bool* keep) {
+  assert_at_safepoint();
+  if (keep == NULL) {
+    _bits->clear();
+  } else {
+    // The bits of a region are whole words (see the class comment)
+    const BitMap::idx_t per_region = HeapRegion::GrainWords >> chunk_word_shift;
+    const uint n = G1CollectedHeap::heap()->max_reserved_regions();
+    for (uint r = 0; r < n; r++) {
+      if (!keep[r]) {
+        _bits->clear_range(r * per_region, (r + 1) * per_region);
+      }
+    }
+  }
   if (_running && !_abort) {
     if (_done) {
       // The threads are finished: nothing waits for the abort

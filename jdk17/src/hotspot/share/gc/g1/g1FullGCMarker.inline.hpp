@@ -110,6 +110,12 @@ inline void G1FullGCMarker::h2_mark_back_ref_target(oop* p, uint64_t label) {
   }
 }
 
+inline void G1FullGCMarker::h2_mark_target(oop obj) {
+  if (mark_object(obj)) {
+    _oop_stack.push(obj);
+  }
+}
+
 template <class T> inline void G1FullGCMarker::mark_and_push(T* p) {
   T heap_oop = RawAccess<>::oop_load(p);
   if (!CompressedOops::is_null(heap_oop)) {

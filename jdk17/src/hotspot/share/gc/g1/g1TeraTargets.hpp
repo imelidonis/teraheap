@@ -9,6 +9,7 @@
 #include "utilities/growableArray.hpp"
 
 class HeapRegion;
+class ObjectClosure;
 class WorkGang;
 class G1TeraTargetRebuildThread;
 
@@ -163,8 +164,16 @@ public:
 
   // A region is freed
   static void clear_region(HeapRegion* hr);
-  // The sets are invalidated: clear the bits, drop a rebuild
-  static void clear_all();
+  // The sets are invalidated: clear the bits, drop a rebuild. With 'keep'
+  // (TeraFullGCUseBackRefSets, indexed by region), the bits of the regions
+  // it marks are kept
+  static void clear_all(const bool* keep = NULL);
+
+  // Full GC (TeraFullGCUseBackRefSets): visit the objects that start in the
+  // set chunks of old region 'hr' and that the last marking did not find
+  // dead (a dead object may point to memory freed since). Returns the
+  // number of objects visited
+  static size_t iterate_targets(HeapRegion* hr, ObjectClosure* cl);
 
   // At the start of every young and mixed pause: swap if the rebuild is
   // done

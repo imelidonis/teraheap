@@ -1075,6 +1075,17 @@ const intx ObjectAlignmentInBytes = 8;
           "cost in its GC efficiency, so regions with many H2 back "        \
           "references rank lower as mixed GC candidates")                   \
                                                                             \
+  product(bool, TeraMixedDeferExpensiveRegions, false,                     \
+          "With TeraH2ScanPauseModel, a mixed GC does not take as one of "  \
+          "its minimum old regions a region whose predicted H2 set-scan "   \
+          "time is above TeraMixedDeferRegionH2ScanMs: the region leaves "  \
+          "the candidates of this marking cycle, while the bytes left "     \
+          "uncollected stay within G1HeapWastePercent")                     \
+                                                                            \
+  product(uintx, TeraMixedDeferRegionH2ScanMs, 0,                           \
+          "With TeraMixedDeferExpensiveRegions, the predicted H2 set-scan " \
+          "time above which a region is deferred. 0: MaxGCPauseMillis")     \
+                                                                            \
   product(bool, TeraH2TargetBitmap, false,                                  \
           "Keep a bitmap of the old objects H2 slots point to, one bit "    \
           "per 512 bytes of the heap. The concurrent-start pause marks "    \

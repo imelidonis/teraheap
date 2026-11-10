@@ -1934,6 +1934,10 @@ jint G1CollectedHeap::initialize() {
     warning("TeraH2ScanCostInEfficiency needs -XX:+TeraH2ScanPauseModel; turned off");
     FLAG_SET_DEFAULT(TeraH2ScanCostInEfficiency, false);
   }
+  if (TeraMixedDeferExpensiveRegions && !TeraH2ScanPauseModel) {
+    warning("TeraMixedDeferExpensiveRegions needs -XX:+TeraH2ScanPauseModel; turned off");
+    FLAG_SET_DEFAULT(TeraMixedDeferExpensiveRegions, false);
+  }
 #endif
 
   size_t max_cards_per_region = ((size_t)1 << (sizeof(CardIdx_t)*BitsPerByte-1)) - 1;

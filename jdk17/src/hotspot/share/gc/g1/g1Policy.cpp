@@ -1181,6 +1181,40 @@ double G1Policy::predict_region_h2_scan_time_ms(HeapRegion* hr) const {
                                                             : _analytics->predict_h2_set_scan_time_ms(cards);
 }
 
+bool G1Policy::defer_expensive_region(G1CollectionSetCandidates* candidates, uint idx) {
+  if (!EnableTeraHeap || !TeraMixedDeferExpensiveRegions) {
+    return false;
+  }
+  HeapRegion* const hr = candidates->at(idx);
+  const double limit_ms = (double) (TeraMixedDeferRegionH2ScanMs > 0 ? TeraMixedDeferRegionH2ScanMs : MaxGCPauseMillis);
+  const double h2_ms = predict_region_h2_scan_time_ms(hr);
+  if (h2_ms <= limit_ms) {
+    return false;
+  }
+  const size_t reclaimable = hr->reclaimable_bytes();
+  const size_t wasted = candidates->wasted_bytes();
+  const size_t allowed = allowed_waste_in_collection_set();
+  const bool defer = wasted + reclaimable <= allowed;
+  if (TeraHeapStatistics) {
+    thlog_or_tty->print_cr("[SHRS][CSET_DEFER] | REGION = %u | DEFERRED = %s | SET_ENTRIES = " SIZE_FORMAT
+                           " | REGIONS_FORM = %s | PREDICTED_H2_MS = %.3f | LIMIT_MS = %.0f"
+                           " | RECLAIMABLE_BYTES = " SIZE_FORMAT " | WASTED_BYTES = " SIZE_FORMAT
+                           " | ALLOWED_WASTE_BYTES = " SIZE_FORMAT,
+                           hr->hrm_index(), defer ? "true" : "false",
+                           G1TeraBackRefs::set_card_count(hr->hrm_index(), h2_full_walk_cards()),
+                           G1TeraBackRefs::has_regions_form(hr->hrm_index()) ? "true" : "false",
+                           h2_ms, limit_ms, reclaimable, wasted, allowed);
+  }
+  if (!defer) {
+    return false;
+  }
+  candidates->remove_at(idx);
+  // As for a pruned region: the remembered set is rebuilt by the next
+  // marking. The back-reference set stays
+  hr->rem_set()->clear(true /* only_cardset */);
+  return true;
+}
+
 class G1H2PredictCSetClosure : public HeapRegionClosure {
   const G1Policy* const _policy;
   double _ms;
@@ -1777,6 +1811,16 @@ void G1Policy::calculate_old_collection_set_regions(G1CollectionSetCandidates* c
                                 num_initial_regions, num_optional_regions);
       break;
     }
+
+#ifdef TERA_CARDS
+    // A minimum region whose H2 set scan alone exceeds the limit: leave it
+    // out. The regions before it moved back by one, so the next candidate
+    // is still at candidate_idx + 1
+    if (num_initial_regions < min_old_cset_length && defer_expensive_region(candidates, candidate_idx)) {
+      hr = candidates->at(++candidate_idx);
+      continue;
+    }
+#endif
 
     double predicted_time_ms = predict_region_total_time_ms(hr, false, h2_conservative);
     time_remaining_ms = MAX2(time_remaining_ms - predicted_time_ms, 0.0);

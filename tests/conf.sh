@@ -40,6 +40,7 @@ ONLY_EVAC_TESTS=(
   "Test_H2_BackRefSets"
   "Test_H2_GroupFreePath"
   "Test_H2_FullGCSets"
+  "Test_H2_MixedDeferExpensive"
 )
 
 # These tests exist only in full benchmark suite

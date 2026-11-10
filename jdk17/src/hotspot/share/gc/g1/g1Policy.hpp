@@ -271,6 +271,11 @@ public:
   // The set scan time of old region hr in a mixed GC (0 when mixed GCs do
   // not scan the sets)
   double predict_region_h2_scan_time_ms(HeapRegion* hr) const;
+  // TeraMixedDeferExpensiveRegions: the minimum old region at 'idx' of the
+  // candidates is too expensive to scan for. If its reclaimable bytes fit
+  // in what is left of the waste allowance, remove it from the candidates
+  // (it stays an old region until the next marking) and return true
+  bool defer_expensive_region(G1CollectionSetCandidates* candidates, uint idx);
 
   // At the start of the H2 card scan (TeraHeapStatistics): the prediction
   // for this pause, printed with the measurement

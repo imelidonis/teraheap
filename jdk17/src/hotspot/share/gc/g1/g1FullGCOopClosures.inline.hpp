@@ -31,6 +31,7 @@
 #include "gc/g1/g1FullCollector.inline.hpp"
 #include "gc/g1/g1ConcurrentMarkBitMap.inline.hpp"
 #include "gc/g1/g1FullGCMarker.inline.hpp"
+#include "gc/g1/g1TeraBackRefRemSet.hpp"
 #include "gc/g1/heapRegionRemSet.hpp"
 #include "gc/teraHeap/teraHeap.inline.hpp"
 #include "memory/iterator.inline.hpp"
@@ -64,6 +65,26 @@ inline void G1MarkAndPushClosure::do_cld(ClassLoaderData* cld) {
   _marker->follow_cld(cld);
 }
 
+// The tag of the H2 card of a field of an object that moves to H2, which
+// points to H1 object 'obj' (its address after the Full GC). In a Full GC
+// that records the back-reference sets, every slot into an old region is
+// in the region's set, and every H1 object is old after the Full GC
+// except the humongous ones: the card is old, so that the next young GC
+// does not scan it, or young for a humongous object, whose cards every
+// young GC scans. Otherwise the card is dirty, as before. Only for a
+// field of an object this thread moves to H2 that points to H1: the region
+// lookup is done for no other pointer
+static inline TeraHeap::H2CardTag h2_moved_field_card_tag(uint worker_id, oop obj) {
+#ifdef TERA_CARDS
+  if (G1TeraBackRefs::is_enabled() && G1TeraBackRefs::is_full_gc_recording() &&
+      Universe::teraHeap()->thread_moves_object_to_h2(worker_id) && !Universe::teraHeap()->is_in_h2(obj)) {
+    return G1CollectedHeap::heap()->heap_region_containing(obj)->is_humongous() ? TeraHeap::H2CardYoung
+                                                                                : TeraHeap::H2CardOld;
+  }
+#endif
+  return TeraHeap::H2CardDirty;
+}
+
 template <class T> inline void G1AdjustClosure::adjust_pointer(T* p) {
   T heap_oop = RawAccess<>::oop_load(p);
   if (CompressedOops::is_null(heap_oop)) {
@@ -86,7 +107,8 @@ template <class T> inline void G1AdjustClosure::adjust_pointer(T* p) {
     // process them further.
     assert(!Universe::teraHeap()->is_in_h2(obj->forwardee()), "Object in non-compacting region moves to H2 without being marked.");
     if (EnableTeraHeap)
-      Universe::teraHeap()->check_for_cross_heap_cross_h2_region_ref(_worker_id, cast_from_oop<HeapWord*>(obj), (void *) p);
+      Universe::teraHeap()->check_for_cross_heap_cross_h2_region_ref(_worker_id, cast_from_oop<HeapWord*>(obj), (void *) p,
+                                                                     h2_moved_field_card_tag(_worker_id, obj));
     return;
   }
 
@@ -100,7 +122,8 @@ template <class T> inline void G1AdjustClosure::adjust_pointer(T* p) {
            p2i(obj), obj->mark().value(), markWord::prototype_for_klass(obj->klass()).value());
 
     if (EnableTeraHeap)
-      Universe::teraHeap()->check_for_cross_heap_cross_h2_region_ref(_worker_id, cast_from_oop<HeapWord*>(obj), (void *) p);
+      Universe::teraHeap()->check_for_cross_heap_cross_h2_region_ref(_worker_id, cast_from_oop<HeapWord*>(obj), (void *) p,
+                                                                     h2_moved_field_card_tag(_worker_id, obj));
     return;
   }
 
@@ -110,8 +133,10 @@ template <class T> inline void G1AdjustClosure::adjust_pointer(T* p) {
     (EnableTeraHeap && Universe::teraHeap()->is_in_h2(forwardee)),
     "should be in object space or H2");
 
+  // A forwardee in H1 is in a compaction region, never humongous
   if (EnableTeraHeap)
-    Universe::teraHeap()->check_for_cross_heap_cross_h2_region_ref(_worker_id, cast_from_oop<HeapWord*>(forwardee), (void *) p);
+    Universe::teraHeap()->check_for_cross_heap_cross_h2_region_ref(_worker_id, cast_from_oop<HeapWord*>(forwardee), (void *) p,
+                                                                   h2_moved_field_card_tag(_worker_id, forwardee));
 
 
 #ifdef TERA_DBG_PHASES

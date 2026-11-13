@@ -29,7 +29,7 @@ TARGET = $(addprefix bin/, \
 				 Test_H2_HumongousBackRefsStress.class Test_TeraHeap_API.class \
 				 Test_H2_BackRefSets.class Test_H2_GroupFreePath.class \
 				 Test_H2_FullGCSets.class Test_H2_MixedDeferExpensive.class \
-				 Test_H2_OccupancyFullGC.class)
+				 Test_H2_OccupancyFullGC.class Test_H2_FullGCCardState.class)
 
 .PHONY: header
 	   

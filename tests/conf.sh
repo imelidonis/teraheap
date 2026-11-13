@@ -42,6 +42,7 @@ ONLY_EVAC_TESTS=(
   "Test_H2_FullGCSets"
   "Test_H2_MixedDeferExpensive"
   "Test_H2_OccupancyFullGC"
+  "Test_H2_FullGCCardState"
 )
 
 # These tests exist only in full benchmark suite

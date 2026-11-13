@@ -137,6 +137,10 @@ public:
   void add_h2_target_objects(size_t n) { Atomic::add(&_h2_target_objects, n); }
 
 private:
+#ifdef TERA_CARDS
+  // TeraHeapStatistics: the H2 cards by state, at the end of the Full GC
+  void print_h2_card_states();
+#endif
   void phase1_mark_live_objects();
   void phase2_prepare_compaction();
   void phase3_adjust_pointers();

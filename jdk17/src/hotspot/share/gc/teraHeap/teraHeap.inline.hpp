@@ -3,6 +3,7 @@
 
 #include "gc/teraHeap/teraHeap.hpp"
 
+#include "gc/parallel/psCardTable.hpp"
 #include "gc/shared/cardTable.hpp"
 #include "oops/instanceKlass.hpp"
 #include "oops/objArrayKlass.hpp"
@@ -83,7 +84,8 @@ inline void TeraHeap::mark_used_region(HeapWord *obj) {
 //  - In some paths (e.g., backward pointer popped from th_adjust_stack where
 //    h1_addr == NULL), do nothing because the card is already
 //    dirty from a prior GC phase.
-inline void TeraHeap::check_for_cross_heap_cross_h2_region_ref(uint thread_id, HeapWord *obj, void *obj_field) {
+inline void TeraHeap::check_for_cross_heap_cross_h2_region_ref(uint thread_id, HeapWord *obj, void *obj_field,
+                                                               H2CardTag tag) {
   const H2GroupState& g = _group_state[thread_id];
 
   // Object is not going to be moved to TeraHeap
@@ -109,7 +111,12 @@ inline void TeraHeap::check_for_cross_heap_cross_h2_region_ref(uint thread_id, H
   HeapWord *h2_obj_field = g.h2_addr + diff;
   assert(is_in_h2(g.h2_addr), "Shoud be in H2");
 
-  th_card_table()->th_write_ref_field(h2_obj_field);
+  if (tag == H2CardDirty) {
+    th_card_table()->th_write_ref_field(h2_obj_field);
+  } else {
+    static_cast<PSCardTable*>(th_card_table())->inline_write_ref_field_gc(h2_obj_field, cast_to_oop(obj),
+                                                                          tag == H2CardOld);
+  }
 }
 
 // Check if the object `obj` is an instance, or an array of instances, of

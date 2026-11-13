@@ -294,10 +294,17 @@ public:
   // Marks the region containing obj as used
   inline void mark_used_region(HeapWord *obj);
 
+  // How check_for_cross_heap_cross_h2_region_ref() tags the H2 card of a
+  // backward reference: dirty (the next young GC scans the card and tags
+  // it), or directly young or old, as the GC tags the cards it scans (a
+  // young card is never made old)
+  enum H2CardTag { H2CardDirty, H2CardYoung, H2CardOld };
+
   // If the current thread is relocating an object to H2, record cross-heap / cross-H2-region
   // reference metadata (region dependency or H2 card marking) for the reference slot `obj_field`.
   // No-op if relocation context is not active.
-  inline void check_for_cross_heap_cross_h2_region_ref(uint thread_id, HeapWord *obj, void *obj_field);
+  inline void check_for_cross_heap_cross_h2_region_ref(uint thread_id, HeapWord *obj, void *obj_field,
+                                                       H2CardTag tag = H2CardDirty);
 
   // Frees all unused regions
   void free_unused_regions(void);
@@ -315,6 +322,14 @@ public:
            "Thread %u corrupted group state.", thread_id);
     g.h1_addr = old_addr;
     g.h2_addr = new_addr;
+  }
+
+  // True while GC thread `thread_id` adjusts the fields of an object it
+  // moves to H2: check_for_cross_heap_cross_h2_region_ref() marks the H2
+  // cards of their backward references
+  bool thread_moves_object_to_h2(uint thread_id) const {
+    const H2GroupState& g = _group_state[thread_id];
+    return g.h2_addr != NULL && g.h1_addr != NULL;
   }
 
   // Disables region groupping (multi-threaded)

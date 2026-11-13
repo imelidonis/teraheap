@@ -398,6 +398,10 @@ void G1FullCollector::complete_collection() {
   if (G1TeraBackRefs::is_enabled() && G1TeraBackRefs::is_full_gc_recording()) {
     G1TeraBackRefs::end_full_gc(_heap->workers());
   }
+  // The H2 cards the next young GC scans (dirty and young) and skips (old)
+  if (EnableTeraHeap && TeraHeapStatistics && !Universe::teraHeap()->h2_is_empty()) {
+    print_h2_card_states();
+  }
 #endif
 
   if (EnableTeraHeap) {
@@ -453,6 +457,30 @@ public:
     _rp_task->rp_work(worker_id, &is_alive, &keep_alive, complete_gc);
   }
 };
+
+#ifdef TERA_CARDS
+void G1FullCollector::print_h2_card_states() {
+  TeraHeap* const th = Universe::teraHeap();
+  PSCardTable* const ct = _heap->th_card_table();
+  const CardTable::CardValue* c = ct->byte_for(th->h2_start_addr());
+  const CardTable::CardValue* const end = ct->byte_for((HeapWord*) th->h2_top_addr() - 1) + 1;
+  size_t dirty = 0, young = 0, old = 0, clean = 0;
+  for (; c < end; c++) {
+    const int v = *c;
+    if (PSCardTable::card_is_dirty(v)) {
+      dirty++;
+    } else if (PSCardTable::card_is_newgen(v)) {
+      young++;
+    } else if (PSCardTable::card_is_oldgen(v)) {
+      old++;
+    } else {
+      clean++;
+    }
+  }
+  thlog_or_tty->print_cr("[FULL_CARDS] | DIRTY = " SIZE_FORMAT " | YOUNG = " SIZE_FORMAT " | OLD = " SIZE_FORMAT
+                         " | CLEAN = " SIZE_FORMAT, dirty, young, old, clean);
+}
+#endif
 
 void G1FullCollector::phase1_mark_live_objects() {
 #ifdef TERA_DEBUG

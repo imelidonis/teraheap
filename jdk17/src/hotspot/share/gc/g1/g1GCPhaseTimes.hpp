@@ -33,6 +33,10 @@
 #include "utilities/enumIterator.hpp"
 #include "utilities/macros.hpp"
 
+#ifdef TWO_FACTOR_COST_MODEL_IN_CSET
+#include "gc/teraHeap/teraStatistics.hpp"
+#endif
+
 class LineBuffer;
 class G1ParScanThreadState;
 class STWGCTimer;

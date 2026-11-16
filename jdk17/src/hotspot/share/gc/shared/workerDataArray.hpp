@@ -28,6 +28,10 @@
 #include "memory/allocation.hpp"
 #include "utilities/debug.hpp"
 
+#ifdef TWO_FACTOR_COST_MODEL_IN_CSET
+#include "gc/teraHeap/teraStatistics.hpp"
+#endif
+
 class outputStream;
 
 template <class T>

@@ -32,6 +32,7 @@
 #include "gc/g1/heapRegion.hpp"
 #include "gc/shared/satbMarkQueue.hpp"
 #include "logging/log.hpp"
+#include "memory/universe.hpp"
 #include "oops/access.inline.hpp"
 #include "oops/compressedOops.inline.hpp"
 #include "oops/oop.inline.hpp"
@@ -156,6 +157,22 @@ void G1BarrierSet::invalidate(MemRegion mr) {
     }
   }
 }
+
+void G1BarrierSet::write_ref_array_work(MemRegion mr) {
+#ifdef TERA_INTERPRETER
+    if (EnableTeraHeap && Universe::is_in_h2(mr.start())) {
+      CardValue* cur  = _th_card_table->byte_for(mr.start());
+      CardValue* last = _th_card_table->byte_after(mr.last());
+      while (cur < last) {
+        *cur = CardTable::dirty_card_val();
+        cur++;
+      }
+      return;
+    }
+#endif
+
+    invalidate(mr); 
+  }
 
 void G1BarrierSet::on_thread_create(Thread* thread) {
   // Create thread local data

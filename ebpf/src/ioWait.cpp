@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <errno.h>
 
 #define LOG(fmt, ...) fprintf(stderr, "[eBPF][log] " fmt "\n", ##__VA_ARGS__)
 
@@ -14,35 +15,45 @@ static int iowait_fd = -1;
 
 // Helper to clear all entries in a BPF hash map
 void clear_bpf_hash_map(int fd) {
-  uint32_t key = 0, next_key = 0;
-  while (bpf_map_get_next_key(fd, &key, &next_key) == 0) {
-    bpf_map_delete_elem(fd, &next_key);
-    key = next_key;
+  uint32_t key;
+  while (bpf_map_get_next_key(fd, nullptr, &key) == 0) {
+    if (bpf_map_delete_elem(fd, &key) != 0) {
+      LOG("Failed to delete key %u while clearing map: %s", key, strerror(errno));
+      break; // avoid spinning forever on a persistent error
+    }
   }
 }
 
 int ebpf_start() {
   mutators_fd = bpf_obj_get("/sys/fs/bpf/mutators");
   if (mutators_fd < 0) {
-    LOG("Failed to open pinned map 'mutators'");
+    LOG("Failed to open pinned map 'mutators': %s", strerror(errno));
   }
 
   enabled_fd = bpf_obj_get("/sys/fs/bpf/enabled");
   if (enabled_fd < 0) {
-    LOG("Failed to open pinned map 'enabled'");
+    LOG("Failed to open pinned map 'enabled': %s", strerror(errno));
   }
 
   iowait_fd = bpf_obj_get("/sys/fs/bpf/iowait");
   if (iowait_fd < 0) {
-    LOG("Failed to open pinned map 'iowait'");
+    LOG("Failed to open pinned map 'iowait': %s", strerror(errno));
   }
 
-  if (mutators_fd >= 0 && enabled_fd >= 0 && iowait_fd >= 0) {
-    LOG("eBPF pinned maps opened successfully");
-    return 0;
+  if (mutators_fd < 0 || enabled_fd < 0 || iowait_fd < 0) {
+    return 1;
   }
 
-  return 1;
+  // Start from a clean slate: a previous JVM may have been killed without
+  // cleaning up. Only one FlexHeap JVM per host is supported.
+  clear_bpf_hash_map(mutators_fd);
+  clear_bpf_hash_map(iowait_fd);
+  uint32_t key = 0, value = 0;
+  bpf_map_update_elem(enabled_fd, &key, &value, BPF_ANY);
+
+  LOG("eBPF pinned maps opened and cleared");
+
+  return 0;
 }
 
 void ebpf_stop() {
@@ -77,7 +88,7 @@ int ebpf_add_tid(int tid) {
 
   uint8_t one = 1;
   if (bpf_map_update_elem(mutators_fd, &tid, &one, BPF_ANY) != 0) {
-    LOG("Failed to add TID %d to 'mutators' map", tid);
+    LOG("Failed to add TID %d to 'mutators' map: %s", tid, strerror(errno));
     return 1;
   }
 

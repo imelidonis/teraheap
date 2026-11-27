@@ -6,24 +6,30 @@
 #include <sys/statfs.h>
 #include <unistd.h>
 
-static const char* PIN_LINK     = "/sys/fs/bpf/sched_switch_link";
-static const char* PIN_MUTATORS = "/sys/fs/bpf/mutators";
-static const char* PIN_ENABLED  = "/sys/fs/bpf/enabled";
-static const char* PIN_IOWAIT   = "/sys/fs/bpf/iowait";
+static const char* PIN_LINK       = "/sys/fs/bpf/sched_switch_link";
+static const char* PIN_EXIT_LINK  = "/sys/fs/bpf/sched_exit_link";
+static const char* PIN_MUTATORS   = "/sys/fs/bpf/mutators";
+static const char* PIN_ENABLED    = "/sys/fs/bpf/enabled";
+static const char* PIN_IOWAIT     = "/sys/fs/bpf/iowait";
 
 static const char *PINS[] = {
   PIN_LINK,
+  PIN_EXIT_LINK,
   PIN_MUTATORS,
   PIN_ENABLED,
   PIN_IOWAIT
 };
 
-static int fail(struct bpf_link *link, struct bpf_object *obj) {
+static int fail(struct bpf_link *switch_link, struct bpf_link *exit_link,
+                struct bpf_object *obj) {
   for (const char *p : PINS)
     unlink(p);
 
-  if (link)
-    bpf_link__destroy(link);
+  if (exit_link)
+    bpf_link__destroy(exit_link);
+
+  if (switch_link)
+    bpf_link__destroy(switch_link);
 
   bpf_object__close(obj);
 
@@ -33,7 +39,9 @@ static int fail(struct bpf_link *link, struct bpf_object *obj) {
 int main() {
   struct bpf_object *obj = nullptr;
   struct bpf_program *prog = nullptr;
-  struct bpf_link *link = nullptr;
+  struct bpf_program *exit_prog = nullptr;
+  struct bpf_link *switch_link = nullptr;
+  struct bpf_link *exit_link = nullptr;
 
   // libbpf version: run 1.0 onwards for convinient error handling
   if (libbpf_major_version() < 1) {
@@ -72,18 +80,36 @@ int main() {
     return 1;
   }
 
+  exit_prog = bpf_object__find_program_by_name(obj, "handle_sched_exit");
+  if (!exit_prog) {
+    fprintf(stderr, "Could not find program 'handle_sched_exit'\n");
+    bpf_object__close(obj);
+    return 1;
+  }
+
   // Attach the program to the sched:sched_switch tracepoint
-  link = bpf_program__attach_tracepoint(prog, "sched", "sched_switch");
-  if (!link) {
+  switch_link = bpf_program__attach_tracepoint(prog, "sched", "sched_switch");
+  if (!switch_link) {
     fprintf(stderr, "Failed to attach tracepoint sched:sched_switch\n");
     bpf_object__close(obj);
     return 1;
   }
 
+  // Attach sched_process_exit (tp_btf; the SEC name tells libbpf how to attach)
+  exit_link = bpf_program__attach(exit_prog);
+  if (!exit_link) {
+    fprintf(stderr, "Failed to attach tp_btf sched_process_exit\n");
+    return fail(switch_link, exit_link, obj);
+  }
+
   // Pin the link
-  if (bpf_link__pin(link, PIN_LINK) != 0) {
+  if (bpf_link__pin(switch_link, PIN_LINK) != 0) {
     fprintf(stderr, "Failed to pin BPF link\n");
-    return fail(link, obj);
+    return fail(switch_link, exit_link, obj);
+  }
+  if (bpf_link__pin(exit_link, PIN_EXIT_LINK) != 0) {
+    fprintf(stderr, "Failed to pin sched_exit link\n");
+    return fail(switch_link, exit_link, obj);
   }
 
   // Pin relevant maps
@@ -105,7 +131,7 @@ int main() {
     if (!pin) continue;
     if (bpf_map__pin(map, pin) != 0) {
       fprintf(stderr, "Failed to pin map %s\n", name);
-      return fail(link, obj);
+      return fail(switch_link, exit_link, obj);
     }
     
     pinned_counter++;
@@ -113,7 +139,7 @@ int main() {
 
   if (pinned_counter != 3) {
     fprintf(stderr, "Expected maps mutators/enabled/iowait, pinned only %d\n", pinned_counter);
-    return fail(link, obj);
+    return fail(switch_link, exit_link, obj);
   }
 
   printf("BPF program loaded and pinned successfully.\n");

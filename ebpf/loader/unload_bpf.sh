@@ -6,6 +6,7 @@ echo "Unloading pinned eBPF objects..."
 
 FILES=(
   "/sys/fs/bpf/sched_switch_link"
+  "/sys/fs/bpf/sched_exit_link"
   "/sys/fs/bpf/mutators"
   "/sys/fs/bpf/enabled"
   "/sys/fs/bpf/iowait"

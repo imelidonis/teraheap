@@ -83,7 +83,6 @@ int BPF_PROG(handle_sched_exit, struct task_struct *p) {
   bpf_map_delete_elem(&start, &tid);
   bpf_map_delete_elem(&iowait, &tid);
   bpf_map_delete_elem(&mutators, &tid);
-  bpf_map_delete_elem(&enabled, &tid);
 
   return 0;
 }

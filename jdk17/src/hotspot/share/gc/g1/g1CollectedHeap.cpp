@@ -29,6 +29,8 @@
 #include "code/codeCache.hpp"
 #include "code/icBuffer.hpp"
 #include "compiler/oopMap.hpp"
+#include "gc/flexHeap/flexHeap.hpp"
+#include "gc/flexHeap/g1FlexHeapSimpleWaitStateMachine.hpp"
 #include "gc/g1/g1Allocator.inline.hpp"
 #include "gc/g1/g1Arguments.hpp"
 #include "gc/g1/g1BarrierSet.hpp"
@@ -1693,6 +1695,11 @@ jint G1CollectedHeap::initialize() {
   ct->initialize(); 
 
   G1BarrierSet* bs;
+
+  if (EnableFlexHeap) {
+    G1FlexHeapSimpleWaitStateMachine *fsm = new G1FlexHeapSimpleWaitStateMachine();
+    FlexHeap::initialize(fsm, ConcGCThreads, G1ConcRefinementThreads);
+  }
 
 #ifdef TERA_CARDS
   //tera card table

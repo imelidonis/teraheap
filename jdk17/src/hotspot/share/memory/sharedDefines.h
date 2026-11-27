@@ -12,6 +12,14 @@
 #ifndef _SHARE_DEFINES_H_
 #define _SHARE_DEFINES_H_
 
+/**********************************
+ * ############################## *
+ *                    
+ * TeraHeap                       *
+ *
+ * ############################## *
+ **********************************/
+
 
  /************************************
   * Source code that we need to remove after testing
@@ -135,5 +143,15 @@
 #define TWO_FACTOR_COST_MODEL_IN_CSET // Use cost model with different cost per byte metrics for h1 and h2 bytes, or not
 
 // #define RUSAGE_MUTATOR  //< Enables rusage measuremetns excluding STW GCs
+
+/**********************************
+ * ############################## *
+ *                    
+ * FlexHeap                       *
+ *
+ * ############################## *
+ **********************************/
+
+#define FLEXHEAP_DEBUG //< Enables debug prints for DynamicHeapResizing policy
 
 #endif  // _SHARE_DEFINES_H_

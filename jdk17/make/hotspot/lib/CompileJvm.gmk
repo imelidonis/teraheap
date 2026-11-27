@@ -54,6 +54,11 @@ JVM_LIBS += \
     -lteraalloc \
     #
 
+ifneq ($(FLEX_EBPF_HOME),)
+  JVM_LDFLAGS += -L$(FLEX_EBPF_HOME)/lib -Wl,-rpath=$(FLEX_EBPF_HOME)/lib
+  JVM_LIBS    += -lebpf_profiler
+endif
+
 # These files and directories are always excluded
 JVM_EXCLUDE_FILES += args.cc
 JVM_EXCLUDES += adlc

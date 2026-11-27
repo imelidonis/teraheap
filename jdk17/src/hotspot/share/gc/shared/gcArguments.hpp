@@ -61,6 +61,8 @@ public:
   void initialize_heap_sizes();
 
   static size_t compute_heap_alignment();
+
+  virtual bool supports_flexheap() const { return false; }
 };
 
 #endif // SHARE_GC_SHARED_GCARGUMENTS_HPP

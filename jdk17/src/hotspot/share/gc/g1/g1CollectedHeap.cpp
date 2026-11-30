@@ -3147,9 +3147,10 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
     const size_t unused = unused_committed_regions_in_bytes();
     const double used_gb = (double) (capacity() - unused) / ONE_GB_IN_BYTES;
 
-    fprintf(stderr, "Current capacity: %.2f GB, Used: %.2f GB\n",
+    fprintf(stderr, "Current capacity: %.2f GB, Used: %.2f GB at timestamp = %.6f\n",
             current_capacity_gb,
-            used_gb);
+            used_gb,
+            os::elapsedTime());
   }
 #endif // FLEXHEAP_DEBUG
 

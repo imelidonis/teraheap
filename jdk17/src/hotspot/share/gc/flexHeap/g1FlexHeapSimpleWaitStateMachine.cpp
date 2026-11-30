@@ -3,6 +3,7 @@
 #include "gc/g1/g1Policy.hpp"
 #include "gc/g1/g1IHOPControl.hpp"
 #include "gc/shared/gc_globals.hpp"
+#include "runtime/os.hpp"
 
 #include <float.h>
 
@@ -256,7 +257,7 @@ void G1FlexHeapSimpleWaitStateMachine::analyze_history(FlexState *cur_state_hist
 
   #ifdef FLEXHEAP_DEBUG
     fprintf(stderr, "Historical Analysis (Averages over %u intervals):\n", FlexIntervalHistoryAmount);
-    fprintf(stderr, "  Avg GC Time: %.2fms, Avg IO Time: %.2fms\n", *avg_gc_time, *avg_io_time);
+    fprintf(stderr, "  Avg GC Time: %.2fms, Avg IO Time: %.2fms at timestamp = %.6f\n", *avg_gc_time, *avg_io_time, os::elapsedTime());
   #endif
 }
 

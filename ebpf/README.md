@@ -68,9 +68,11 @@ make unload
 You can call the following functions from native code:
 
 ```cpp
-void ebpf_enable_tracking();       // Start tracking
-void ebpf_disable_tracking();      // Stop tracking and print total wait time
-void ebpf_add_tid(int tid);        // Add a mutator thread ID to monitor
+int ebpf_start();               // start ebpf
+int ebpf_stop();                // stop ebpf
+int ebpf_enable_tracking();     // Start tracking
+double ebpf_disable_tracking(); // Stop tracking and return total wait time
+int ebpf_add_tid(int tid);      // Add a mutator thread ID to monitor
 ```
 
 **Example:**

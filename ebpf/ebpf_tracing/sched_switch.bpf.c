@@ -53,7 +53,7 @@ int handle_sched_switch(struct trace_event_raw_sched_switch *ctx) {
 
   // Track I/O wait start if prev_tid is a mutator and enters D state
   u8 *tracked_prev = bpf_map_lookup_elem(&mutators, &prev_tid);
-  if (tracked_prev && ctx->prev_state == TASK_UNINTERRUPTIBLE) {
+  if (tracked_prev && (ctx->prev_state & TASK_UNINTERRUPTIBLE) != 0) {
     bpf_map_update_elem(&start, &prev_tid, &ts, BPF_ANY);
   }
 

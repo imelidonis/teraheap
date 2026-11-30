@@ -46,6 +46,8 @@ class G1Arguments : public GCArguments {
 
 public:
   static size_t heap_reserved_size_bytes();
+
+  virtual bool supports_flexheap() const { return true; }
 };
 
 #endif // SHARE_GC_G1_G1ARGUMENTS_HPP

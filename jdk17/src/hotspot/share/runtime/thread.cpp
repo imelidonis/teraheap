@@ -38,6 +38,7 @@
 #include "compiler/compileBroker.hpp"
 #include "compiler/compileTask.hpp"
 #include "compiler/compilerThread.hpp"
+#include "gc/flexHeap/flexHeap.hpp"
 #include "gc/shared/barrierSet.hpp"
 #include "gc/shared/collectedHeap.hpp"
 #include "gc/shared/gcId.hpp"
@@ -1203,6 +1204,13 @@ JavaThread::JavaThread(ThreadFunction entry_point, size_t stack_sz) : JavaThread
   // by creator! Furthermore, the thread must also explicitly be added to the Threads list
   // by calling Threads:add. The reason why this is not done here, is because the thread
   // object must be fully initialized (take a look at JVM_Start)
+  
+  if (EnableFlexHeap && thr_type == os::java_thread) {
+    OSThread *osthread = this->osthread();
+
+    if (osthread != nullptr)
+      FlexHeap::flexheap()->get_resizing_policy()->record_mutator_thread_id(osthread->thread_id());
+  }
 }
 
 JavaThread::~JavaThread() {

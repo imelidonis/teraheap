@@ -689,7 +689,18 @@
   product(uintx, GCDrainStackTargetSize, 64,                                \
           "Number of entries we will try to leave on the stack "            \
           "during parallel gc")                                             \
-          range(0, max_juint)
+          range(0, max_juint)                                               \
+  product(bool, EnableFlexHeap, false,                                      \
+          "Enable dynamic heap resizing")                                   \
+  product(uint, FlexIntervalHistoryAmount, 10,                              \
+          "Number of intervals to collect history before taking action")    \
+          range(1, max_juint)                                               \
+  product(double, FlexNegligibleIOFactor, 0.0,                              \
+          "Multiplier for IO negligible condition. 0 disables this rule")   \
+          range(0.0, 100.0)                                                 \
+  product(uintx, FlexDRAMLimit, 0,                                          \
+          "DRAM limit for FlexHeap (in bytes e.g 20GB=21474836480)")        \
+          range(0, max_uintx)
 
 // end of GC_FLAGS
 

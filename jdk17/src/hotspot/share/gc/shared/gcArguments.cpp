@@ -58,6 +58,12 @@ void GCArguments::initialize() {
     // If class unloading is disabled, also disable concurrent class unloading.
     FLAG_SET_CMDLINE(ClassUnloadingWithConcurrentMark, false);
   }
+
+  if (EnableFlexHeap && !supports_flexheap()) {
+    vm_exit_during_initialization(
+      "EnableFlexHeap is not supported with the selected garbage collector",
+      "Currently supported: G1 (-XX:+UseG1GC)");
+  }
 }
 
 void GCArguments::initialize_heap_sizes() {

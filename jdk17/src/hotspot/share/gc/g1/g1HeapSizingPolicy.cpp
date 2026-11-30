@@ -266,3 +266,69 @@ size_t G1HeapSizingPolicy::full_collection_resize_amount(bool& expand) {
   return 0;
 }
 
+// Maps how far short-term GC CPU usage is above its target (relative, >= 0) to
+// a step multiplier in [1.3, 4.2] range.
+// Sigmoid: small excess -> small step, large excess saturates.
+static double flexheap_expand_scale(double relative_excess) {
+  const double min_scale  = 1.3;
+  const double max_scale  = 4.2;
+  const double steepness  = 6.0;
+  const double inflection = 1.0;
+  const double sigmoid = 1.0 / (1.0 + exp(-steepness * (relative_excess - inflection)));
+
+  return min_scale + (max_scale - min_scale) * sigmoid;
+}
+
+size_t G1HeapSizingPolicy::flexheap_expand_amount() {
+  assert(GCTimeRatio > 0, "must be");
+
+  const size_t reserved_bytes  = _g1h->max_capacity();
+  const size_t committed_bytes = _g1h->capacity();
+  if (committed_bytes >= reserved_bytes) {
+    return 0;
+  }
+  const size_t uncommitted_bytes = reserved_bytes - committed_bytes;
+
+  const double target = scale_with_heap(1.0 / (1.0 + GCTimeRatio));
+  const double usage  = _analytics->short_term_pause_time_ratio();
+
+  const double relative_excess = MAX2(0.0, (usage - target) / target);
+  // NOTE: in the original PR this was always calculated with 0.0
+  const double scale = flexheap_expand_scale(/* TODO: replace with 'relative_excess' */ 0.0);
+
+  const size_t base_bytes = MIN2(uncommitted_bytes * G1ExpandByPercentOfAvailable / 100,
+                                 committed_bytes);
+  const size_t scaled_bytes = (size_t)((double) base_bytes * scale);
+  const size_t min_expand_bytes = MIN2((size_t) HeapRegion::GrainBytes, uncommitted_bytes);
+  const size_t expand_bytes = clamp(scaled_bytes, min_expand_bytes, uncommitted_bytes);
+
+#ifdef FLEXHEAP_DEBUG
+  fprintf(stderr, "FlexHeap expand: usage %1.4f target %1.4f excess %1.2f scale %1.2f "
+                            "amount %zuB (%zu regions)\n",
+                            usage, target, relative_excess, scale,
+                            expand_bytes, expand_bytes / HeapRegion::GrainBytes);
+#endif // FLEXHEAP_DEBUG
+
+  return expand_bytes;
+}
+
+size_t G1HeapSizingPolicy::flexheap_shrink_amount() {
+  const size_t committed_bytes = _g1h->capacity();
+  const size_t free_bytes = (size_t) _g1h->num_free_regions() * HeapRegion::GrainBytes;
+
+  // Shrink by a fraction of the free regions (50% by default), so repeated
+  // shrinks decay geometrically and never remove everything at once.
+  size_t shrink_bytes = free_bytes * G1ShrinkByPercentOfAvailable / 100;
+
+  // Safety: never ask for more than is committed, and keep region alignment.
+  shrink_bytes = MIN2(shrink_bytes, committed_bytes);
+  shrink_bytes = align_down(shrink_bytes, (size_t) HeapRegion::GrainBytes);
+
+#ifdef FLEXHEAP_DEBUG
+  fprintf(stderr, "FlexHeap shrink: committed %zuB free %zuB amount %zuB (%zu regions)\n",
+          committed_bytes, free_bytes, shrink_bytes, shrink_bytes / HeapRegion::GrainBytes);
+#endif
+
+  return shrink_bytes;
+}
+

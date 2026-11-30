@@ -26,6 +26,7 @@
 #include "classfile/systemDictionary.hpp"
 #include "code/codeCache.hpp"
 #include "compiler/oopMap.hpp"
+#include "gc/flexHeap/flexHeap.hpp"
 #include "gc/g1/g1CollectedHeap.hpp"
 #include "gc/g1/g1FullCollector.inline.hpp"
 #include "gc/g1/g1FullGCAdjustTask.hpp"
@@ -227,6 +228,14 @@ void G1FullCollector::prepare_collection() {
     }
   #endif
   }
+
+  if (EnableFlexHeap) {
+    // NOTE: `end_interval_stats` was not called in the original PR.
+    // However, not calling it leaves stale statistics for `dram_repartion`.
+    // Check whether this was intentional and if so remove this call.
+    FlexHeap::flexheap()->get_resizing_policy()->end_interval_stats();
+    FlexHeap::flexheap()->get_resizing_policy()->start_full_gc_timer();
+  }
 }
 
 void G1FullCollector::collect() {
@@ -271,6 +280,10 @@ void G1FullCollector::complete_collection() {
 
   if (EnableTeraHeap) {
     Universe::teraHeap()->h2_complete_transfers();  
+  }
+
+  if (EnableFlexHeap) {
+    FlexHeap::flexheap()->get_resizing_policy()->end_full_gc_timer();
   }
   
 #ifdef RUSAGE_MUTATOR

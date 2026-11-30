@@ -23,6 +23,7 @@
  */
 
 #include "precompiled.hpp"
+#include "gc/flexHeap/flexHeap.hpp"
 #include "gc/g1/g1BarrierSet.hpp"
 #include "gc/g1/g1BatchedGangTask.hpp"
 #include "gc/g1/g1BlockOffsetTable.inline.hpp"
@@ -2003,10 +2004,20 @@ public:
   void work(uint worker_id) {
     SuspendibleThreadSetJoiner sts_join;
 
+    if (EnableFlexHeap) {
+      // Start timer for concurrent gc thread
+      FlexHeap::flexheap()->get_resizing_policy()->register_concurrent_gc_threads_timers(worker_id, true);
+    }
+
     G1CollectedHeap* g1h = G1CollectedHeap::heap();
 
     G1RebuildRemSetHeapRegionClosure cl(g1h, _cm, _worker_id_offset + worker_id);
     g1h->heap_region_par_iterate_from_worker_offset(&cl, &_hr_claimer, worker_id);
+
+    if (EnableFlexHeap) {
+      // End timer for concurrent gc thread
+      FlexHeap::flexheap()->get_resizing_policy()->register_concurrent_gc_threads_timers(worker_id, false);
+    }
   }
 };
 

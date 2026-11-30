@@ -26,6 +26,7 @@
 #include "classfile/classLoaderDataGraph.hpp"
 #include "classfile/systemDictionary.hpp"
 #include "code/codeCache.hpp"
+#include "gc/flexHeap/flexHeap.hpp"
 #include "gc/g1/g1BarrierSet.hpp"
 #include "gc/g1/g1CollectedHeap.inline.hpp"
 #include "gc/g1/g1CollectorState.hpp"
@@ -795,6 +796,11 @@ public:
     {
       SuspendibleThreadSetJoiner sts_join;
 
+      if (EnableFlexHeap) {
+        // Start timer for concurrent gc thread
+        FlexHeap::flexheap()->get_resizing_policy()->register_concurrent_gc_threads_timers(worker_id, true);
+      }
+
       assert(worker_id < _cm->active_tasks(), "invariant");
 
       G1CMTask* task = _cm->task(worker_id);
@@ -810,6 +816,11 @@ public:
       }
       task->record_end_time();
       guarantee(!task->has_aborted() || _cm->has_aborted(), "invariant");
+
+      if (EnableFlexHeap) {
+        // End timer for concurrent gc thread
+        FlexHeap::flexheap()->get_resizing_policy()->register_concurrent_gc_threads_timers(worker_id, false);
+      }
     }
 
     double end_vtime = os::elapsedVTime();
@@ -886,11 +897,21 @@ public:
     assert(Thread::current()->is_ConcurrentGC_thread(),
            "this should only be done by a conc GC thread");
 
+    if (EnableFlexHeap) {
+      // Starting timer for concurrent gc thread
+      FlexHeap::flexheap()->get_resizing_policy()->register_concurrent_gc_threads_timers(worker_id, true);
+    }
+
     G1CMRootMemRegions* root_regions = _cm->root_regions();
     const MemRegion* region = root_regions->claim_next();
     while (region != NULL) {
       _cm->scan_root_region(region, worker_id);
       region = root_regions->claim_next();
+    }
+
+    if (EnableFlexHeap) {
+      // End timer for concurrent gc thread
+      FlexHeap::flexheap()->get_resizing_policy()->register_concurrent_gc_threads_timers(worker_id, false);
     }
   }
 };
@@ -927,10 +948,20 @@ void G1ConcurrentMark::concurrent_cycle_start() {
   _gc_tracer_cm->report_gc_start(GCCause::_no_gc /* first parameter is not used */, _gc_timer_cm->gc_start());
 
   _g1h->trace_heap_before_gc(_gc_tracer_cm);
+
+  if (EnableFlexHeap) {
+    // NOTE: coordinator thread start
+    FlexHeap::flexheap()->get_resizing_policy()->register_concurrent_gc_threads_timers(ConcGCThreads, true);
+  }
 }
 
 void G1ConcurrentMark::concurrent_cycle_end() {
   _g1h->collector_state()->set_clearing_next_bitmap(false);
+  
+  if (EnableFlexHeap) {
+    // NOTE: coordinator thread end
+    FlexHeap::flexheap()->get_resizing_policy()->register_concurrent_gc_threads_timers(ConcGCThreads, false);
+  }
 
   _g1h->trace_heap_after_gc(_gc_tracer_cm);
 
@@ -1192,6 +1223,11 @@ void G1ConcurrentMark::remark() {
 
   bool const mark_finished = !has_overflown();
   if (mark_finished) {
+    if (EnableFlexHeap) {
+      // End interval timer and disable ebpf tracking
+      FlexHeap::flexheap()->get_resizing_policy()->end_interval_stats();
+    }
+
     weak_refs_work(false /* clear_all_soft_refs */);
 
     SATBMarkQueueSet& satb_mq_set = G1BarrierSet::satb_mark_queue_set();
@@ -1237,8 +1273,15 @@ void G1ConcurrentMark::remark() {
       ClassLoaderDataGraph::purge(/*at_safepoint*/true);
     }
 
-    _g1h->resize_heap_if_necessary();
-    _g1h->uncommit_regions_if_necessary();
+    if (EnableFlexHeap) {
+      const double remark_duration = os::elapsedTime() - start;
+
+      FlexHeap::flexheap()->get_resizing_policy()->register_stw_pause(remark_duration);
+      FlexHeap::flexheap()->get_resizing_policy()->dram_repartition(true);
+    } else {
+      _g1h->resize_heap_if_necessary();
+      _g1h->uncommit_regions_if_necessary();
+    }
 
     if (EnableTeraHeap)
       Universe::teraHeap()->free_unused_regions();

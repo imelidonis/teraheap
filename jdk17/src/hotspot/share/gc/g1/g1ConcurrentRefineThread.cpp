@@ -23,6 +23,7 @@
  */
 
 #include "precompiled.hpp"
+#include "gc/flexHeap/flexHeap.hpp"
 #include "gc/g1/g1BarrierSet.hpp"
 #include "gc/g1/g1ConcurrentRefine.hpp"
 #include "gc/g1/g1ConcurrentRefineStats.hpp"
@@ -115,18 +116,40 @@ void G1ConcurrentRefineThread::run_service() {
     {
       SuspendibleThreadSetJoiner sts_join;
 
+      if (EnableFlexHeap) {
+        // Start timer for refinement thread
+        FlexHeap::flexheap()->get_resizing_policy()->register_refinement_threads_timers(_worker_id, true);
+      }
+
       while (!should_terminate()) {
         if (sts_join.should_yield()) {
           // Accumulate changed stats before possible GC that resets stats.
           total_stats += *_refinement_stats - start_stats;
+
+          if (EnableFlexHeap) {
+            // End timer for refinement thread
+            FlexHeap::flexheap()->get_resizing_policy()->register_refinement_threads_timers(_worker_id, false);
+          }
+
           sts_join.yield();
           // Reinitialize baseline stats after safepoint.
           start_stats = *_refinement_stats;
+
+          if (EnableFlexHeap) {
+            // Start timer for refinement thread
+            FlexHeap::flexheap()->get_resizing_policy()->register_refinement_threads_timers(_worker_id, true);
+          }
+
           continue;             // Re-check for termination after yield delay.
         }
 
         bool more_work = _cr->do_refinement_step(_worker_id, _refinement_stats);
         if (maybe_deactivate(more_work)) break;
+      }
+
+      if (EnableFlexHeap) {
+        // End timer for refinement thread
+        FlexHeap::flexheap()->get_resizing_policy()->register_refinement_threads_timers(_worker_id, false);
       }
     }
 

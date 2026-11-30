@@ -312,7 +312,13 @@
   product(bool, G1UsePreventiveGC, true, DIAGNOSTIC,                        \
           "Allows collections to be triggered proactively based on the      \
            number of free regions and the expected survival rates in each   \
-           section of the heap.")
+           section of the heap.")                                           \
+                                                                            \
+  product(uint, G1ShrinkByPercentOfAvailable, 50, EXPERIMENTAL,             \
+          "FlexHeap: maximum percentage of the free regions released in a " \
+          "single shrink step")                                             \
+          range(0, 100)
+
 
 // end of GC_G1_FLAGS
 

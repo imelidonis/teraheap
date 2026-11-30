@@ -1078,8 +1078,13 @@ void G1CollectedHeap::prepare_heap_for_mutators() {
   assert(num_free_regions() == 0, "we should not have added any free regions");
   rebuild_region_sets(false /* free_list_only */);
   abort_refinement();
-  resize_heap_if_necessary();
-  uncommit_regions_if_necessary();
+
+  if (EnableFlexHeap) {
+    FlexHeap::flexheap()->get_resizing_policy()->dram_repartition();
+  } else {
+    resize_heap_if_necessary();
+    uncommit_regions_if_necessary();
+  }
 
   // Rebuild the strong code root lists for each region
   rebuild_strong_code_roots();
@@ -1234,8 +1239,21 @@ bool G1CollectedHeap::upgrade_to_full_collection() {
 void G1CollectedHeap::resize_heap_if_necessary() {
   assert_at_safepoint_on_vm_thread();
 
-  bool should_expand;
-  size_t resize_amount = _heap_sizing_policy->full_collection_resize_amount(should_expand);
+  bool should_expand = false;
+  size_t resize_amount = 0;
+
+  if (EnableFlexHeap) {
+    FlexHeapDynamicResizingPolicy *flex_policy = FlexHeap::flexheap()->get_resizing_policy();
+
+    if (flex_policy->should_grow_heap()) {
+      resize_amount = _heap_sizing_policy->flexheap_expand_amount();
+      should_expand = true;
+    } else if (flex_policy->should_shrink_heap()) {
+      resize_amount = _heap_sizing_policy->flexheap_shrink_amount();
+    }
+  } else {
+    resize_amount = _heap_sizing_policy->full_collection_resize_amount(should_expand);
+  }
 
   if (resize_amount == 0) {
     return;
@@ -3122,10 +3140,36 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
   }
 #endif // RUSAGE_MUTATOR
 
+#ifdef FLEXHEAP_DEBUG
+  if (EnableFlexHeap) {
+    constexpr double ONE_GB_IN_BYTES = 1 * 1024.0 * 1024.0 * 1024.0;
+    const double current_capacity_gb = (double) capacity() / ONE_GB_IN_BYTES;
+    const size_t unused = unused_committed_regions_in_bytes();
+    const double used_gb = (double) (capacity() - unused) / ONE_GB_IN_BYTES;
+
+    fprintf(stderr, "Current capacity: %.2f GB, Used: %.2f GB\n",
+            current_capacity_gb,
+            used_gb);
+  }
+#endif // FLEXHEAP_DEBUG
+
   GCIdMark gc_id_mark;
 
   SvcGCMarker sgcm(SvcGCMarker::MINOR);
   ResourceMark rm;
+
+  double stw_timer_start = 0.0;
+
+  if (EnableFlexHeap) {
+    // Record GC start time
+    stw_timer_start = os::elapsedTime();
+
+    FlexHeap::flexheap()->get_resizing_policy()->end_interval_stats();
+
+    if (gc_cause() == GCCause::_g1_periodic_collection) {
+      policy()->collector_state()->set_initiate_conc_mark_if_possible(false);
+    }
+  }
 
   policy()->note_gc_start();
 
@@ -3303,7 +3347,14 @@ void G1CollectedHeap::do_collection_pause_at_safepoint_helper(double target_paus
 
         _allocator->init_mutator_alloc_regions();
 
-        expand_heap_after_young_collection();
+        if (EnableFlexHeap) {
+          const double stw_timer_end = os::elapsedTime() - stw_timer_start;
+
+          FlexHeap::flexheap()->get_resizing_policy()->register_stw_pause(stw_timer_end);
+          FlexHeap::flexheap()->get_resizing_policy()->dram_repartition();
+        } else {
+          expand_heap_after_young_collection();
+        }
 
         // Refine the type of a concurrent mark operation now that we did the
         // evacuation, eventually aborting it.

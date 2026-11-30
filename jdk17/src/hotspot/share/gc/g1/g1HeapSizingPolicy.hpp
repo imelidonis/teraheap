@@ -62,6 +62,10 @@ public:
   // Clear ratio tracking data used by expansion_amount().
   void clear_ratio_check_data();
 
+  // FlexHeap resizing
+  size_t flexheap_expand_amount();
+  size_t flexheap_shrink_amount();
+
   static G1HeapSizingPolicy* create(const G1CollectedHeap* g1h, const G1Analytics* analytics);
 };
 

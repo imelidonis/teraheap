@@ -3,13 +3,16 @@
 #include "memory/padded.inline.hpp"
 #include "memory/sharedDefines.h"
 #include "oops/oop.inline.hpp"
+#include "runtime/atomic.hpp"
 #include "runtime/globals.hpp"
 #include "runtime/globals_extension.hpp"
 #include "runtime/java.hpp"
 #include "runtime/mutexLocker.hpp"
 #include "runtime/os.hpp"
 #include "logging/log.hpp"
+#include "utilities/growableArray.hpp"
 #include "utilities/powerOfTwo.hpp"
+#include "utilities/quickSort.hpp"
 
 
 char *TeraHeap::_start_addr = NULL;
@@ -63,6 +66,9 @@ TeraHeap::TeraHeap() {
 
   // NOTE: not freed, TeraHeap lives until the process ends
   _fgc_stacks = PaddedArray<H2FullGCStacks, mtGC>::create_unfreeable(ParallelGCThreads);
+  _fgc_adjust_slots = NULL;
+  _fgc_adjust_next = 0;
+  _fgc_random_faults = false;
 
   // G1 learns the H2 copy cost from the per-worker H2 times and bytes,
   // also without the statistics
@@ -206,6 +212,83 @@ void TeraHeap::h2_clear_fgc_stacks() {
     _fgc_stacks[i].adjust.clear(true);
     _fgc_stacks[i].humongous.clear(true);
   }
+  h2_free_adjust_slots();
+}
+
+size_t TeraHeap::h2_sort_adjust_slots() {
+  assert(_fgc_adjust_slots == NULL, "freed after the previous phase 3");
+  const uint n = h2_num_fgc_stacks();
+  size_t total = 0;
+  for (uint i = 0; i < n; i++) {
+    total += _fgc_stacks[i].adjust.size();
+  }
+  GrowableArrayCHeap<oop*, mtGC>* const all =
+    new GrowableArrayCHeap<oop*, mtGC>((int) MAX2(total, (size_t) 1));
+  for (uint i = 0; i < n; i++) {
+    Stack<oop *, mtGC>& s = _fgc_stacks[i].adjust;
+    while (!s.is_empty()) {
+      all->append(s.pop());
+    }
+    s.clear(true);
+  }
+  if (all->length() > 1) {
+    QuickSort::sort(all->adr_at(0), (size_t) all->length(),
+                    [](oop* x, oop* y) { return x < y ? -1 : (x > y ? 1 : 0); }, false);
+  }
+  // Unique, in place
+  int kept = 0;
+  for (int i = 0; i < all->length(); i++) {
+    if (kept > 0 && all->at(i) == all->at(kept - 1)) {
+      continue;
+    }
+    all->at_put(kept++, all->at(i));
+  }
+  const size_t dropped = (size_t) (all->length() - kept);
+  all->trunc_to(kept);
+  _fgc_adjust_slots = all;
+  _fgc_adjust_next = 0;
+  return dropped;
+}
+
+bool TeraHeap::h2_claim_adjust_chunk(oop*** begin, oop*** end) {
+  const size_t len = (size_t) _fgc_adjust_slots->length();
+  if (Atomic::load(&_fgc_adjust_next) >= len) {
+    return false;
+  }
+  const size_t start = Atomic::fetch_and_add(&_fgc_adjust_next, h2_adjust_chunk);
+  if (start >= len) {
+    return false;
+  }
+  *begin = _fgc_adjust_slots->adr_at((int) start);
+  *end = *begin + MIN2(h2_adjust_chunk, len - start);
+  return true;
+}
+
+size_t TeraHeap::h2_adjust_slots() const {
+  return _fgc_adjust_slots == NULL ? 0 : (size_t) _fgc_adjust_slots->length();
+}
+
+size_t TeraHeap::h2_adjust_chunks() const {
+  return (h2_adjust_slots() + h2_adjust_chunk - 1) / h2_adjust_chunk;
+}
+
+void TeraHeap::h2_free_adjust_slots() {
+  delete _fgc_adjust_slots;
+  _fgc_adjust_slots = NULL;
+  _fgc_adjust_next = 0;
+}
+
+void TeraHeap::h2_fgc_random_faults_begin() {
+  assert(!_fgc_random_faults, "sanity");
+  ::h2_enable_random_faults();
+  _fgc_random_faults = true;
+}
+
+void TeraHeap::h2_fgc_random_faults_end() {
+  if (_fgc_random_faults) {
+    ::h2_enable_rand();   // MADV_NORMAL, the default
+    _fgc_random_faults = false;
+  }
 }
 
 bool TeraHeap::h2_fgc_stacks_empty() {
@@ -215,7 +298,7 @@ bool TeraHeap::h2_fgc_stacks_empty() {
       return false;
     }
   }
-  return true;
+  return _fgc_adjust_slots == NULL;
 }
 
 // Give advise to kernel to expect page references in random order

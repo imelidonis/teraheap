@@ -52,6 +52,19 @@ void G1CollectionSetCandidates::remove_from_end(uint num_remove, size_t wasted) 
 #endif
   _num_regions -= num_remove;
   _remaining_reclaimable_bytes -= wasted;
+  _wasted_bytes += wasted;
+}
+
+void G1CollectionSetCandidates::remove_at(uint idx) {
+  assert(idx >= _front_idx && idx < _num_regions, "index %u not in [%u, %u)", idx, _front_idx, _num_regions);
+  const size_t reclaimable = _regions[idx]->reclaimable_bytes();
+  for (uint i = idx; i > _front_idx; i--) {
+    _regions[i] = _regions[i - 1];
+  }
+  DEBUG_ONLY(_regions[_front_idx] = NULL;)
+  _front_idx++;
+  _remaining_reclaimable_bytes -= reclaimable;
+  _wasted_bytes += reclaimable;
 }
 
 void G1CollectionSetCandidates::iterate(HeapRegionClosure* cl) {

@@ -72,3 +72,9 @@ void h2_enable_seq() {
 void h2_enable_rand() {
   madvise(th_mem_pool.mmap_start, dev_size, MADV_NORMAL);
 }
+
+// Give advise to kernel to read only the faulting page (no readahead), for
+// scattered accesses. h2_enable_rand() restores the default.
+void h2_enable_random_faults(void) {
+  madvise(th_mem_pool.mmap_start, dev_size, MADV_RANDOM);
+}

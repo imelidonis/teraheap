@@ -28,6 +28,7 @@
 #include "gc/g1/g1FullCollector.hpp"
 
 #include "gc/g1/g1FullGCHeapRegionAttr.hpp"
+#include "gc/g1/g1TeraBackRefRemSet.hpp"
 #include "gc/teraHeap/teraHeap.inline.hpp"
 #include "oops/oopsHierarchy.hpp"
 
@@ -93,7 +94,20 @@ inline bool G1FullCollector::h2_should_trace(T* p, uint worker_id) {
 
   const bool to_young = g1h->is_in_young(obj);
   Universe::teraHeap()->h2_push_backward_reference(worker_id, (void *)p, obj, to_young);
-  g1h->th_card_table()->inline_write_ref_field_gc((void *) p, obj, !(to_young || g1h->heap_region_containing(obj)->is_humongous()));
+  // The card is young for a humongous object, whose cards every young GC
+  // scans. A young object is old after the Full GC: in a Full GC that
+  // records the back-reference sets, its slot is in its region's set, so
+  // its card is old (the walk cleaned the card before this scan). Without
+  // the recording the card stays young until the next young GC
+  bool young_card = g1h->heap_region_containing(obj)->is_humongous();
+#ifdef TERA_CARDS
+  if (!(G1TeraBackRefs::is_enabled() && G1TeraBackRefs::is_full_gc_recording())) {
+    young_card = young_card || to_young;
+  }
+#else
+  young_card = young_card || to_young;
+#endif
+  g1h->th_card_table()->inline_write_ref_field_gc((void *) p, obj, !young_card);
 
   return false;
 }

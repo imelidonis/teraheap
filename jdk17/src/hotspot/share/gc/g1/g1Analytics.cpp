@@ -105,6 +105,14 @@ G1Analytics::G1Analytics(const G1Predictions* predictor) :
     _h2_chunk_cost_per_byte_ms_seq(new TruncatedSeq(TruncatedSeqLength)),
     _h2_chunk_cost_samples(new G1H2Samples((uint) TeraH2CostSamples)),
   #endif
+  #ifdef TERA_CARDS
+    _h2_walk_cost_per_card_ms_seq(new TruncatedSeq(TruncatedSeqLength)),
+    _h2_scan_cost_per_card_ms_seq(new TruncatedSeq(TruncatedSeqLength)),
+    _h2_set_scan_cost_per_entry_ms_seq(new TruncatedSeq(TruncatedSeqLength)),
+    _young_h2_walk_scanned_cards_seq(new TruncatedSeq(TruncatedSeqLength)),
+    _mixed_h2_walk_scanned_cards_seq(new TruncatedSeq(TruncatedSeqLength)),
+    _full_h2_walk_scanned_cards_seq(new TruncatedSeq(TruncatedSeqLength)),
+  #endif
     _recent_prev_end_times_for_all_gcs_sec(new TruncatedSeq(NumPrevPausesForHeuristics)),
     _long_term_pause_time_ratio(0.0),
     _short_term_pause_time_ratio(0.0) {
@@ -130,6 +138,15 @@ G1Analytics::G1Analytics(const G1Predictions* predictor) :
   _constant_other_time_ms_seq->add(constant_other_time_ms_defaults[index]);
   _young_other_cost_per_region_ms_seq->add(young_other_cost_per_region_ms_defaults[index]);
   _non_young_other_cost_per_region_ms_seq->add(non_young_other_cost_per_region_ms_defaults[index]);
+
+#ifdef TERA_CARDS
+  // The H2 scan costs start from values measured on HBase, so that an old
+  // region with a large back-reference set is not predicted free before the
+  // first sample. A card of the walk is mostly in memory; a set entry
+  // often faults in a cold H2 page
+  _h2_scan_cost_per_card_ms_seq->add(0.001);
+  _h2_set_scan_cost_per_entry_ms_seq->add(0.003);
+#endif
 
   // start conservatively (around 50ms is about right)
   _concurrent_mark_remark_times_ms->add(0.05);
@@ -290,6 +307,53 @@ void G1Analytics::report_h2_chunk_cost_per_byte_ms(double h2_cost_per_byte_ms) {
 
 void G1Analytics::report_h2_chunk_cost_sample(double h2_cost_per_byte_ms) {
   _h2_chunk_cost_samples->add(h2_cost_per_byte_ms, TeraH2CostPercentile);
+}
+#endif
+
+#ifdef TERA_CARDS
+void G1Analytics::report_h2_walk_cost_per_card_ms(double cost_per_card_ms) {
+  _h2_walk_cost_per_card_ms_seq->add(cost_per_card_ms);
+}
+
+void G1Analytics::report_h2_scan_cost_per_card_ms(double cost_per_card_ms) {
+  _h2_scan_cost_per_card_ms_seq->add(cost_per_card_ms);
+}
+
+void G1Analytics::report_h2_set_scan_cost_per_entry_ms(double cost_per_entry_ms) {
+  _h2_set_scan_cost_per_entry_ms_seq->add(cost_per_entry_ms);
+}
+
+void G1Analytics::report_h2_walk_scanned_cards(double cards, bool for_young_gc, bool full_walk) {
+  if (full_walk) {
+    _full_h2_walk_scanned_cards_seq->add(cards);
+  } else if (for_young_gc) {
+    _young_h2_walk_scanned_cards_seq->add(cards);
+  } else {
+    _mixed_h2_walk_scanned_cards_seq->add(cards);
+  }
+}
+
+double G1Analytics::predict_h2_walk_time_ms(size_t walked_cards) const {
+  return walked_cards * predict_zero_bounded(_h2_walk_cost_per_card_ms_seq);
+}
+
+double G1Analytics::predict_h2_scan_time_ms(size_t scanned_cards) const {
+  return scanned_cards * predict_zero_bounded(_h2_scan_cost_per_card_ms_seq);
+}
+
+double G1Analytics::predict_h2_set_scan_time_ms(size_t set_entries) const {
+  return set_entries * predict_zero_bounded(_h2_set_scan_cost_per_entry_ms_seq);
+}
+
+size_t G1Analytics::predict_h2_walk_scanned_cards(bool for_young_gc, bool full_walk, size_t fallback) const {
+  if (full_walk) {
+    return _full_h2_walk_scanned_cards_seq->num() > 0 ? predict_size(_full_h2_walk_scanned_cards_seq) : fallback;
+  }
+  TruncatedSeq const* seq = for_young_gc ? _young_h2_walk_scanned_cards_seq : _mixed_h2_walk_scanned_cards_seq;
+  if (seq->num() == 0) {
+    seq = _young_h2_walk_scanned_cards_seq;
+  }
+  return predict_size(seq);
 }
 #endif
 

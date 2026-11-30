@@ -84,7 +84,7 @@ bool G1FullGCPrepareTask::G1CalculatePointersClosure::do_heap_region(HeapRegion*
     } else if (hr->is_closed_archive()) {
       // nothing to do with closed archive region
     } else {
-      assert(MarkSweepDeadRatio > 0,
+      assert(MarkSweepDeadRatio > 0 || _collector->is_h2_pinned(hr->hrm_index()),
              "only skip compaction for other regions when MarkSweepDeadRatio > 0");
 
       if (EnableTeraHeap && TeraHeapStatistics)
@@ -162,6 +162,13 @@ bool G1FullGCPrepareTask::G1CalculatePointersClosure::should_compact(HeapRegion*
   size_t live_words = _collector->live_words(hr->hrm_index());
   size_t h2_live_words = _collector->h2_live_words(hr->hrm_index());
   size_t live_words_threshold = _collector->scope()->region_compaction_threshold();
+
+  // TeraFullGCUseBackRefSets: a region much of H2 points into stays in
+  // place, so that the H2 slots into it need no change. An empty one is
+  // compacted (freed)
+  if (_collector->is_h2_pinned(hr->hrm_index()) && live_words > 0) {
+    return false;
+  }
 
   // G1 compacts regions below the MarkSweepDeadRatio threshold
   if (live_words <= live_words_threshold) {

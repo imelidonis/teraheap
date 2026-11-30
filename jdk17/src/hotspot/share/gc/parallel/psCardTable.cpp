@@ -33,6 +33,7 @@
 #include "memory/iterator.inline.hpp"
 #include "oops/access.inline.hpp"
 #include "oops/oop.inline.hpp"
+#include "runtime/os.hpp"
 #include "runtime/prefetch.inline.hpp"
 #include "utilities/align.hpp"
 
@@ -352,11 +353,14 @@ void PSCardTable::scavenge_contents_parallel(ObjectStartArray* start_array,
 
 #ifdef TERA_CARDS
 #include "gc/g1/g1OopClosures.inline.hpp"
+#include "gc/g1/g1TeraBackRefRemSet.hpp"
 void PSCardTable::h2_scavenge_contents_parallel(
                             H2ToH1Closure* cl,
 													  uint stripe_number, //_worker_id
 													  uint stripe_total,  //total gc threads
-													  bool scan_old       //the old cards are scanned : mixed gc, young + initial marking gc
+													  bool scan_old,      //the old cards are scanned : mixed gc, young + initial marking gc
+                            bool region_mask,
+                            H2WalkStats* stats
                             ) {
                      
   ObjectStartArray* start_array = Universe::teraHeap()->h2_start_array();
@@ -412,6 +416,10 @@ void PSCardTable::h2_scavenge_contents_parallel(
 		if (worker_end_card > end_card) {
 			worker_end_card = end_card;
 		}
+
+    if (stats != NULL) {
+      stats->walked_cards += pointer_delta(worker_end_card, worker_start_card, sizeof(CardValue));
+    }
  
 		// We do not want to scan objects more than once. In order to accomplish
 		// this, we assert that any object with an object head inside our
@@ -447,13 +455,20 @@ void PSCardTable::h2_scavenge_contents_parallel(
 
 
 
+    // The old cards of the stripe are scanned too when its H2 regions are
+    // in the region mask (one H2 region per stripe, or the regions of an
+    // object that spans several)
+    const bool by_mask = !scan_old && region_mask &&
+                         G1TeraBackRefScan::mask_covers(addr_for(worker_start_card), addr_for(worker_end_card));
+    const bool stripe_scan_old = scan_old || by_mask;
+
     // this thread scans from worker_start_card to worker_end_card 
     // those cards are in the threads' stripe
 		CardValue* current_card = worker_start_card;
 		while (current_card < worker_end_card) {
 			
       // skip any clean cards (no back refs here)
-      while (current_card < worker_end_card && th_card_is_clean(*current_card, scan_old)) {
+      while (current_card < worker_end_card && th_card_is_clean(*current_card, stripe_scan_old)) {
         current_card++;
 			}
 
@@ -462,9 +477,9 @@ void PSCardTable::h2_scavenge_contents_parallel(
       //dirty card found
 			CardValue* first_unclean_card = current_card;
 			// Find last dirty card in sequence
-			while (current_card < worker_end_card && !th_card_is_clean(*current_card, scan_old)) {
+			while (current_card < worker_end_card && !th_card_is_clean(*current_card, stripe_scan_old)) {
 				
-        while (current_card < worker_end_card && !th_card_is_clean(*current_card, scan_old)) {
+        while (current_card < worker_end_card && !th_card_is_clean(*current_card, stripe_scan_old)) {
 					current_card++;
         }
         
@@ -515,8 +530,19 @@ void PSCardTable::h2_scavenge_contents_parallel(
                "Following clean card: %p must be less than worker end card %p",
                following_clean_card, worker_end_card);
 
+        const jlong scan_start = stats != NULL ? os::elapsed_counter() : 0;
         last_scanned = h2_scan_card_range(cl, first_unclean_card, following_clean_card,
                                           last_scanned, first_object_within_slice, sp_top);
+        if (stats != NULL) {
+          const jlong ticks = os::elapsed_counter() - scan_start;
+          const size_t cards = pointer_delta(following_clean_card, first_unclean_card, sizeof(CardValue));
+          stats->scan_ticks += ticks;
+          stats->scanned_cards += cards;
+          if (by_mask) {
+            stats->mask_scan_ticks += ticks;
+            stats->mask_scanned_cards += cards;
+          }
+        }
       }
 			// "current_card" is still the "following_clean_card" or
 			// the current_card is >= the worker_end_card so the
@@ -599,6 +625,12 @@ oop* PSCardTable::h2_scan_card_range(H2ToH1Closure* cl,
   // The part of H2 this run covers. Object arrays are clipped to it.
   const MemRegion mr(run_start, (HeapWord*) to);
 
+  // H2 back-reference sets: keep the card values before cleaning them,
+  // to tell the slots that are new since the last pause
+  if (G1TeraBackRefs::is_enabled()) {
+    cl->begin_run(first, (size_t) (last - first), run_start);
+  }
+
   // Clean the cards of the run. They become old/young again if 'cl'
   // finds a backward reference on them, or stay clean.
   for (CardValue* c = first; c < last; c++) {
@@ -613,6 +645,10 @@ oop* PSCardTable::h2_scan_card_range(H2ToH1Closure* cl,
 
     assert(!Universe::teraHeap()->is_metadata(m), "its metadata");
     assert(oopDesc::is_oop_or_null(m), "check for header");
+
+    if (G1TeraBackRefs::is_enabled()) {
+      cl->begin_object(p, m->is_objArray());
+    }
 
     if (m->is_objArray()) {
       // Only the elements on the cards of this run

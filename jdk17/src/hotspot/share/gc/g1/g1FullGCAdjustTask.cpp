@@ -32,6 +32,7 @@
 #include "gc/g1/g1FullGCMarker.hpp"
 #include "gc/g1/g1FullGCOopClosures.inline.hpp"
 #include "gc/g1/heapRegion.inline.hpp"
+#include "gc/g1/g1TeraBackRefRemSet.hpp"
 #include "gc/shared/gcTraceTime.inline.hpp"
 #include "gc/shared/referenceProcessor.hpp"
 #include "gc/shared/weakProcessor.inline.hpp"
@@ -39,6 +40,7 @@
 #include "logging/log.hpp"
 #include "memory/iterator.inline.hpp"
 #include "runtime/atomic.hpp"
+#include "runtime/os.hpp"
 
 #ifdef TERA_DBG_VERIFY_CT
 // TODO: remove
@@ -95,6 +97,33 @@ public:
 };
 #endif // TERA_DEBUG
 
+#ifdef TERA_CARDS
+// Target bitmap: records the fields of an object that moves to H2 and
+// point to H1, after they are adjusted. The slot is the field in the H2
+// copy
+class G1TeraRecordMovedClosure : public BasicOopIterateClosure {
+  const char* const _from;   // the object, where it is now
+  char* const       _to;     // its H2 copy
+  const uint        _worker_id;
+
+  template <class T> void do_oop_work(T* p) {
+    const oop o = RawAccess<>::oop_load(p);
+    if (o != NULL && !Universe::teraHeap()->is_in_h2(o)) {
+      G1TeraBackRefs::record_full_gc(_worker_id, _to + ((const char*) p - _from), o);
+    }
+  }
+
+public:
+  G1TeraRecordMovedClosure(oop from, oop to, uint worker_id) :
+    _from((const char*) cast_from_oop<HeapWord*>(from)),
+    _to((char*) cast_from_oop<HeapWord*>(to)), _worker_id(worker_id) { }
+
+  virtual void do_oop(oop* p)       { do_oop_work(p); }
+  virtual void do_oop(narrowOop* p) { do_oop_work(p); }
+  virtual ReferenceIterationMode reference_iteration_mode() { return DO_FIELDS; }
+};
+#endif
+
 class G1AdjustLiveClosure : public StackObj {
   G1AdjustClosure* _adjust_closure;
   uint worker_id;
@@ -117,6 +146,13 @@ public:
     #endif // TERA_DEBUG
 
       res = object->oop_iterate_size(_adjust_closure);
+
+#ifdef TERA_CARDS
+      if (G1TeraBackRefs::is_enabled() && G1TeraBackRefs::is_full_gc_recording()) {
+        G1TeraRecordMovedClosure rec(object, object->forwardee(), worker_id);
+        object->oop_iterate(&rec);
+      }
+#endif
 
     #ifdef TERA_DBG_VERIFY_CT
       G1ValidateDirtyCardsClosure card_cl(object, worker_id);
@@ -152,6 +188,14 @@ class G1AdjustRegionClosure : public HeapRegionClosure {
       Universe::teraHeap()->thread_enable_groups(_worker_id, cast_from_oop<HeapWord*>(obj), cast_from_oop<HeapWord*>(obj->forwardee()));
       obj->oop_iterate(&cl, MemRegion(r->bottom(), r->top()));
       Universe::teraHeap()->thread_disable_groups(_worker_id);
+#ifdef TERA_CARDS
+      // A humongous object that moves to H2: its fields are back references
+      if (G1TeraBackRefs::is_enabled() && G1TeraBackRefs::is_full_gc_recording() &&
+          EnableTeraHeap && obj->is_forwarded() && Universe::teraHeap()->is_in_h2(obj->forwardee())) {
+        G1TeraRecordMovedClosure rec(obj, obj->forwardee(), _worker_id);
+        obj->oop_iterate(&rec, MemRegion(r->bottom(), r->top()));
+      }
+#endif
     } else if (!r->is_closed_archive() && !r->is_free()) {
       // Closed archive regions never change references and only contain
       // references into other closed regions and are always live. Free
@@ -162,6 +206,31 @@ class G1AdjustRegionClosure : public HeapRegionClosure {
     return false;
   }
 };
+
+// Adjust one H2 slot with a backward reference to H1
+static void adjust_back_ref(TeraHeap* th, G1AdjustClosure* cl, uint worker_id, oop* obj) {
+#ifdef TERA_DBG_PHASES
+  {
+    stdprint << "### Phase 3 Adjusting backrefs obj " << *obj << "\n";
+  }
+#endif // DEBUG
+
+  // The H2 field with a backward reference to H1 is in a reclaimed
+  // region with dead objects so skip it.
+  if (th->is_in_reclaimed_region((char *) obj)) {
+    return;
+  }
+
+  th->thread_enable_groups(worker_id, NULL, (HeapWord*) obj);
+  cl->do_oop(obj);
+#ifdef TERA_CARDS
+  // Target bitmap: the slot and the new address of its object
+  if (G1TeraBackRefs::is_enabled() && G1TeraBackRefs::is_full_gc_recording()) {
+    G1TeraBackRefs::record_full_gc(worker_id, obj, *obj);
+  }
+#endif
+  th->thread_disable_groups(worker_id);
+}
 
 G1FullGCAdjustTask::G1FullGCAdjustTask(G1FullCollector* collector) :
     G1FullGCTask("G1 Adjust", collector),
@@ -180,33 +249,30 @@ void G1FullGCAdjustTask::work(uint worker_id) {
 
   G1AdjustClosure _adjust_cl(collector(), worker_id);
 
-  // Adjust backward references: each worker drains the adjust stacks
-  // worker_id, worker_id + n, ...
+  // Adjust backward references: the sorted slots (TeraFullGCUseBackRefSets),
+  // in chunks claimed in address order; otherwise each worker drains the
+  // adjust stacks worker_id, worker_id + n, ...
   if (EnableTeraHeap) {
     TeraHeap* th = Universe::teraHeap();
-    for (uint s = worker_id; s < th->h2_num_fgc_stacks(); s += collector()->workers()) {
-      oop *obj = th->h2_pop_back_ref_to_adjust(s);
-
-      while (obj != NULL) {
-      #ifdef TERA_DBG_PHASES
-        {
-          stdprint << "### Phase 3 Adjusting backrefs obj " << *obj << "\n";
+    const jlong t0 = TeraHeapStatistics ? os::javaTimeNanos() : 0;
+    if (th->h2_has_adjust_slots()) {
+      oop** begin;
+      oop** end;
+      while (th->h2_claim_adjust_chunk(&begin, &end)) {
+        for (oop** p = begin; p < end; p++) {
+          adjust_back_ref(th, &_adjust_cl, worker_id, *p);
         }
-      #endif // DEBUG
-        
-        // The H2 field with a backward reference to H1 is in a reclaimed
-        // region with dead objects so skip it.  
-        if (th->is_in_reclaimed_region((char *) obj)) {
-          obj = th->h2_pop_back_ref_to_adjust(s);
-          continue;
-        }
-
-        th->thread_enable_groups(worker_id, NULL, (HeapWord*) obj);
-        _adjust_cl.do_oop(obj);
-        th->thread_disable_groups(worker_id);
-
-        obj = th->h2_pop_back_ref_to_adjust(s);
       }
+    } else {
+      for (uint s = worker_id; s < th->h2_num_fgc_stacks(); s += collector()->workers()) {
+        for (oop* obj = th->h2_pop_back_ref_to_adjust(s); obj != NULL;
+             obj = th->h2_pop_back_ref_to_adjust(s)) {
+          adjust_back_ref(th, &_adjust_cl, worker_id, obj);
+        }
+      }
+    }
+    if (TeraHeapStatistics) {
+      th->h2_set_adjust_ms(worker_id, (os::javaTimeNanos() - t0) / (double) NANOSECS_PER_MILLISEC);
     }
   }
 

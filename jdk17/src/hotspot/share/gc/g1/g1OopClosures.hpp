@@ -82,6 +82,11 @@ public:
     G1ScanClosureBase(g1h, pss) { }
 
   template <class T> void do_oop_work(T* p);
+#ifdef TERA_CARDS
+  // A field of an H2 object that was remembered as a reference into an
+  // optional region, before that region is evacuated
+  template <class T> void do_h2_oop_work(T* p);
+#endif
   virtual void do_oop(narrowOop* p) { do_oop_work(p); }
   virtual void do_oop(oop* p)       { do_oop_work(p); }
 };
@@ -345,11 +350,36 @@ class H2ToH1Closure : public G1ScanClosureBase {
   uint _worker_id;
   bool in_full_gc;
 
+  // H2 back-reference sets: the cards of the run being scanned, as they
+  // were before the scan. _run_states is NULL when the run had no dirty
+  // card, or when this pause does not record from the card scan by card
+  // state (sets not valid, or the concurrent-start pause records all).
+  const uint8_t* _run_states;
+  uint32_t _run_first_card;   // card index of _run_states[0]
+  size_t _run_len;
+  bool _obj_header_dirty;     // the header card of the object being scanned was dirty
+                              // (a barrier that marks the header card, not
+                              // the field's, would make its fields new)
+  // Scans the old cards of the back-reference sets (mixed GC): every
+  // H2 -> H2 reference on them is already in the dependency sets
+  bool _set_scan;
 
   inline void mark_object(oop obj);
   inline void enable_tera_flag(void* p, oop obj);
+  // True if slot p is new since the last pause: on a card that was dirty,
+  // or in an object whose header card was dirty
+  inline bool slot_is_new(void* p) const;
   public:
   H2ToH1Closure(G1CollectedHeap* g1h, G1ParScanThreadState* pss, uint worker_id);
+
+  // The card scan calls these: before it cleans the run of cards
+  // [first, first + len) that starts at H2 address run_start, and before
+  // it scans each object of the run
+  inline void begin_run(const uint8_t* first, size_t len, const void* run_start);
+  inline void begin_object(const void* obj, bool is_obj_array);
+
+  // The closure scans the back-reference sets (G1TeraBackRefScan::scan())
+  void set_set_scan() { _set_scan = true; }
   
   template <class T> void do_oop_work(T* p);
   virtual void do_oop(narrowOop* p) { do_oop_work(p); }

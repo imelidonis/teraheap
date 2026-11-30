@@ -1029,6 +1029,123 @@ const intx ObjectAlignmentInBytes = 8;
   product(bool, ProtectH2RegionsOnFree, false,                              \
           "Protect H2 regions when they are freed")                         \
                                                                             \
+  product(bool, TeraBackRefRemSet, false,                                   \
+          "Keep, for each G1 old region, the set of H2 cards that may "     \
+          "point into it (H2 back-reference set)")                          \
+                                                                            \
+  product(uintx, TeraBackRefRemSetSparseMax, 4096,                          \
+          "Most H2 cards a back-reference set keeps as a list, before it "  \
+          "keeps one bit per 2MB of H2 instead")                            \
+          range(1, max_juint)                                               \
+                                                                            \
+  product(uintx, TeraBackRefRemSetCoarsePercent, 50,                        \
+          "When the 2MB parts of a back-reference set cover more than "     \
+          "this percent of the used H2, the set keeps one bit per H2 "      \
+          "region instead (the old cards of those H2 regions)")            \
+          range(1, 100)                                                     \
+                                                                            \
+  product(bool, VerifyTeraBackRefRemSet, false, DIAGNOSTIC,                 \
+          "At the end of each young and mixed pause, check that every H2 "  \
+          "slot that points into an old region is in the region's "         \
+          "back-reference set (slow)")                                      \
+                                                                            \
+  product(bool, TeraBackRefRemSetScan, false,                               \
+          "Mixed GCs scan only the old H2 cards in the back-reference sets "\
+          "of the old regions they collect, instead of every old H2 card. " \
+          "Needs TeraBackRefRemSet")                                        \
+                                                                            \
+  product(bool, TeraBackRefRootScan, false,                                 \
+          "The concurrent-start pause (or, with TeraConcurrentH2RootScan, " \
+          "the concurrent H2 root scan) scans only the old H2 cards in "    \
+          "the back-reference sets, instead of every old H2 card, when "    \
+          "the sets are complete. Regions whose set keeps H2 regions "      \
+          "are not scanned for: their objects that the last marking "       \
+          "found live are marked. Needs TeraBackRefRemSet")                 \
+                                                                            \
+  product(bool, TeraH2ScanPauseModel, false,                                \
+          "G1 learns the cost of the H2 card scan and predicts it: per "    \
+          "pause (walk of the H2 card table and the cards it scans) and, "  \
+          "with TeraBackRefRemSetScan, per old region (the cards of its "   \
+          "back-reference set), for the pause-time checks of the "          \
+          "collection set. Without it, the scan is part of G1's constant "  \
+          "other time")                                                     \
+                                                                            \
+  product(bool, TeraH2ScanCostInEfficiency, false,                          \
+          "With TeraH2ScanPauseModel, also count a region's H2 set-scan "   \
+          "cost in its GC efficiency, so regions with many H2 back "        \
+          "references rank lower as mixed GC candidates")                   \
+                                                                            \
+  product(bool, TeraMixedDeferExpensiveRegions, false,                     \
+          "With TeraH2ScanPauseModel, a mixed GC does not take as one of "  \
+          "its minimum old regions a region whose predicted H2 set-scan "   \
+          "time is above TeraMixedDeferRegionH2ScanMs: the region leaves "  \
+          "the candidates of this marking cycle, while the bytes left "     \
+          "uncollected stay within G1HeapWastePercent")                     \
+                                                                            \
+  product(uintx, TeraMixedDeferRegionH2ScanMs, 0,                           \
+          "With TeraMixedDeferExpensiveRegions, the predicted H2 set-scan " \
+          "time above which a region is deferred. 0: MaxGCPauseMillis")     \
+                                                                            \
+  product(uintx, TeraFullGCOccupancyPercent, 0,                             \
+          "G1: start a Full GC when, at the end of a mixed GC cycle, the "  \
+          "old generation (old and humongous regions) is at least this "    \
+          "percent of its capacity: the maximum heap minus the minimum "    \
+          "young generation. 0: off")                                       \
+          range(0, 100)                                                     \
+                                                                            \
+  product(uintx, TeraFullGCMinIntervalSec, 300,                             \
+          "With TeraFullGCOccupancyPercent, the seconds after a Full GC "   \
+          "it started before it may start the next one. The wait doubles "  \
+          "after a Full GC that frees less than 10 percent of the heap "    \
+          "from the old generation")                                        \
+          range(1, max_uintx)                                               \
+                                                                            \
+  product(bool, TeraH2TargetBitmap, false,                                  \
+          "Keep a bitmap of the old objects H2 slots point to, one bit "    \
+          "per 512 bytes of the heap. The concurrent-start pause marks "    \
+          "them from it instead of scanning the old H2 cards. Needs "       \
+          "TeraBackRefRemSet; turns off TeraBackRefRootScan and "           \
+          "TeraConcurrentH2RootScan")                                       \
+                                                                            \
+  product(bool, TeraFullGCUseBackRefSets, false,                            \
+          "With TeraH2TargetBitmap and complete back-reference sets, a "    \
+          "Full GC scans only the dirty and young H2 cards and the cards " \
+          "of the sets, not all of H2. It keeps in place the old regions " \
+          "whose set covers much of H2 (TeraFullGCPinSetPercent) and "     \
+          "marks their H2 targets from the target bitmap")                  \
+                                                                            \
+  product(uintx, TeraFullGCPinSetPercent, 10,                               \
+          "With TeraFullGCUseBackRefSets, a Full GC keeps in place an old " \
+          "region whose back-reference set is of the form Regions, or of " \
+          "the form Coarse and covers more than this percent of the used " \
+          "H2")                                                             \
+          range(0, 100)                                                     \
+                                                                            \
+  product(bool, TeraFullGCRandomFaults, true,                              \
+          "With TeraFullGCUseBackRefSets, a Full GC turns off the kernel " \
+          "readahead on H2 while it scans the cards and adjusts the slots " \
+          "(phases 1 to 3): a fault reads only its page")                   \
+                                                                            \
+  product(uintx, TeraH2TargetRebuildCycles, 8,                              \
+          "With TeraH2TargetBitmap, rebuild the target bitmap and the "     \
+          "back-reference sets concurrently every this many concurrent "    \
+          "starts, to drop stale bits and entries. 0: never")               \
+                                                                            \
+  product(uint, TeraH2TargetRebuildThreads, 0,                              \
+          "Threads of the target bitmap rebuild. 0: ConcGCThreads")         \
+                                                                            \
+  product(bool, TeraConcurrentH2RootScan, false,                            \
+          "Scan the old H2 cards during concurrent marking, before the "    \
+          "mark loop, instead of in the concurrent-start pause: mark and "  \
+          "label the old objects they point to, group the H2 regions, and " \
+          "with TeraBackRefRemSet fill the back-reference sets")            \
+                                                                            \
+  product(uintx, TeraConcurrentH2RootScanBufferEntries, 131072,             \
+          "A marking worker of the concurrent H2 root scan adds its "       \
+          "recorded back references (8 bytes each) to the back-reference "  \
+          "sets when its buffer holds this many")                           \
+          range(1024, max_juint)                                            \
+                                                                            \
   product(uintx, TeraHeapSize, 0,                                           \
           "(depricated?)Initial TeraHeap total size(in bytes)")             \
                                                                             \

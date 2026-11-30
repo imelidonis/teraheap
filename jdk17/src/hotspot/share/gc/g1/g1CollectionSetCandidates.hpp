@@ -48,13 +48,18 @@ class G1CollectionSetCandidates : public CHeapObj<mtGC> {
   // The index of the next candidate old region to be considered for
   // addition to the current collection set.
   uint _front_idx;
+  // The reclaimable bytes of the regions removed without being collected:
+  // pruned after marking, or deferred by a mixed GC
+  // (TeraMixedDeferExpensiveRegions)
+  size_t _wasted_bytes;
 
 public:
   G1CollectionSetCandidates(HeapRegion** regions, uint num_regions, size_t remaining_reclaimable_bytes) :
     _regions(regions),
     _num_regions(num_regions),
     _remaining_reclaimable_bytes(remaining_reclaimable_bytes),
-    _front_idx(0) { }
+    _front_idx(0),
+    _wasted_bytes(0) { }
 
   ~G1CollectionSetCandidates() {
     FREE_C_HEAP_ARRAY(HeapRegion*, _regions);
@@ -78,6 +83,10 @@ public:
   void remove(uint num_regions);
   // Remove num_remove regions from the back of the collection set candidate list.
   void remove_from_end(uint num_remove, size_t wasted);
+  // Remove the region at idx (at or after the front) without collecting it.
+  // The regions before it move back by one, so the order stays the same
+  void remove_at(uint idx);
+  size_t wasted_bytes() const { return _wasted_bytes; }
 
   // Iterate over all remaining collection set candidate regions.
   void iterate(HeapRegionClosure* cl);

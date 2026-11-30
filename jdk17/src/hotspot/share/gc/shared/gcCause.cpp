@@ -105,6 +105,9 @@ const char* GCCause::to_string(GCCause::Cause cause) {
     case _g1_preventive_collection:
       return "G1 Preventive Collection";
 
+    case _tera_occupancy_full_gc:
+      return "TeraHeap Occupancy";
+
     case _dcmd_gc_run:
       return "Diagnostic Command";
 

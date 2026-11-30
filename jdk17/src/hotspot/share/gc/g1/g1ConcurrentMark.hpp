@@ -559,6 +559,12 @@ public:
   // them.
   void scan_root_regions();
 
+#ifdef TERA_CARDS
+  // TeraConcurrentH2RootScan: visit the old H2 cards for marking roots,
+  // after root-region scanning (see G1TeraH2RootScan)
+  void scan_h2_roots();
+#endif
+
   // Scan a single root MemRegion to mark everything reachable from it.
   void scan_root_region(const MemRegion* region, uint worker_id);
 

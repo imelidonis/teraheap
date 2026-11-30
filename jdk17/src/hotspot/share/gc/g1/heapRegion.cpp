@@ -153,6 +153,15 @@ void HeapRegion::calc_gc_efficiency() {
   // a mixed gc because the region will only be evacuated during a
   // mixed gc.
   double region_elapsed_time_ms = policy->predict_region_total_time_ms(this, false /* for_young_gc */);
+#ifdef TERA_CARDS
+  // The H2 set-scan cost of the region counts in the pause-time checks of
+  // the collection set, but not in the ranking, unless
+  // TeraH2ScanCostInEfficiency: regions with many H2 back references hold
+  // the objects marking labeled for H2
+  if (EnableTeraHeap && TeraH2ScanPauseModel && !TeraH2ScanCostInEfficiency) {
+    region_elapsed_time_ms -= policy->predict_region_h2_scan_time_ms(this);
+  }
+#endif
   _gc_efficiency = (double) reclaimable_bytes() / region_elapsed_time_ms;
 }
 

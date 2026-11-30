@@ -24,11 +24,12 @@
 
 #include "precompiled.hpp"
 #include "classfile/classLoaderDataGraph.hpp"
-#include "gc/g1/g1CollectedHeap.hpp"
+#include "gc/g1/g1CollectedHeap.inline.hpp"
 #include "gc/g1/g1FullCollector.hpp"
-#include "gc/g1/g1FullGCMarker.hpp"
+#include "gc/g1/g1FullGCMarker.inline.hpp"
 #include "gc/g1/g1FullGCMarkTask.hpp"
 #include "gc/g1/g1FullGCOopClosures.inline.hpp"
+#include "gc/g1/g1TeraTargets.hpp"
 #include "gc/shared/gcTraceTime.inline.hpp"
 #include "gc/shared/referenceProcessor.hpp"
 #include "gc/teraHeap/teraHeap.inline.hpp"
@@ -72,6 +73,28 @@ void G1FullGCMarkTask::work(uint worker_id) {
       }
     }
   }
+
+#ifdef TERA_CARDS
+  // TeraFullGCUseBackRefSets: the H2 targets in the regions kept in place,
+  // from the target bitmap. Worker w takes pinned regions w, w + n, ...
+  if (collector()->h2_uses_sets()) {
+    class MarkTargetClosure : public ObjectClosure {
+      G1FullGCMarker* const _marker;
+    public:
+      MarkTargetClosure(G1FullGCMarker* marker) : _marker(marker) { }
+      void do_object(oop obj) { _marker->h2_mark_target(obj); }
+    } cl(marker);
+    const GrowableArrayCHeap<uint, mtGC>* const pinned = collector()->h2_pinned_list();
+    G1CollectedHeap* const g1h = G1CollectedHeap::heap();
+    size_t visited = 0;
+    for (int i = (int) worker_id; i < pinned->length(); i += (int) collector()->workers()) {
+      visited += G1TeraTargets::iterate_targets(g1h->region_at(pinned->at(i)), &cl);
+    }
+    if (TeraHeapStatistics) {
+      collector()->add_h2_target_objects(visited);
+    }
+  }
+#endif
 
   if (ClassUnloading) {
     _root_processor.process_strong_roots(marker->mark_closure(),

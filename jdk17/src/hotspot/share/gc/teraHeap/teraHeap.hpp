@@ -20,6 +20,7 @@
 
 class CardTable;
 class HeapRegion;
+template <typename E, MEMFLAGS F> class GrowableArrayCHeap;
 
 class TeraHeap: public CHeapObj<mtInternal> {
 private:
@@ -48,6 +49,8 @@ private:
     // First regions of humongous objects to move to H2: pushed in phase 2
     // (prepare compaction), moved in phase 4 (compaction)
     Stack<HeapRegion *, mtGC> humongous;
+    // TeraHeapStatistics: this thread's time adjusting H2 slots in phase 3
+    double adjust_ms;
 #ifdef ASSERT
     // H1 regions freed after moving their humongous object to H2 in
     // phase 4, checked to be on the free list at the end of Full GC
@@ -55,6 +58,13 @@ private:
 #endif // ASSERT
   };
   PaddedEnd<H2FullGCStacks>* _fgc_stacks;   // one per GC thread
+
+  // TeraFullGCUseBackRefSets: the slots to adjust in phase 3, sorted by
+  // address and without duplicates (instead of the adjust stacks). The
+  // threads claim chunks of h2_adjust_chunk slots from _fgc_adjust_next
+  GrowableArrayCHeap<oop*, mtGC>* _fgc_adjust_slots;
+  volatile size_t _fgc_adjust_next;
+  bool _fgc_random_faults;                   // readahead is off for this Full GC
 
   /*---------------------------------------------*/
 
@@ -184,6 +194,39 @@ public:
   // True if all Full GC stacks are empty
   bool h2_fgc_stacks_empty();
 
+  // TeraFullGCUseBackRefSets: move the slots of the adjust stacks to one
+  // array sorted by address, without duplicates (a slot must be adjusted
+  // once). A slot may be pushed twice: the walk and the set scan, or two
+  // set-scan workers, scan a whole object that lies on cards of both.
+  // Phase 3 adjusts the slots in address order, so a thread touches the
+  // H2 pages one after the other. Returns the number of slots dropped
+  size_t h2_sort_adjust_slots();
+
+  static const size_t h2_adjust_chunk = 1024;
+
+  // True if phase 3 adjusts the sorted slots (not the adjust stacks)
+  bool h2_has_adjust_slots() const { return _fgc_adjust_slots != NULL; }
+
+  // Claim the next chunk of sorted slots [*begin, *end); false when all are
+  // claimed (multi-threaded)
+  bool h2_claim_adjust_chunk(oop*** begin, oop*** end);
+
+  // Number of sorted slots and chunks
+  size_t h2_adjust_slots() const;
+  size_t h2_adjust_chunks() const;
+
+  // Free the sorted slots: after phase 3
+  void h2_free_adjust_slots();
+
+  // TeraHeapStatistics: the time of thread `worker_id` adjusting H2 slots
+  void h2_set_adjust_ms(uint worker_id, double ms) { _fgc_stacks[worker_id].adjust_ms = ms; }
+  double h2_adjust_ms(uint worker_id) const { return _fgc_stacks[worker_id].adjust_ms; }
+
+  // TeraFullGCRandomFaults: turn off the kernel readahead on H2 for the
+  // phases of a Full GC that touch scattered H2 pages, and turn it back on
+  void h2_fgc_random_faults_begin();
+  void h2_fgc_random_faults_end();
+
   // Give advise to kernel to expect page references in random order
   void h2_enable_rand_faults();
 
@@ -251,10 +294,17 @@ public:
   // Marks the region containing obj as used
   inline void mark_used_region(HeapWord *obj);
 
+  // How check_for_cross_heap_cross_h2_region_ref() tags the H2 card of a
+  // backward reference: dirty (the next young GC scans the card and tags
+  // it), or directly young or old, as the GC tags the cards it scans (a
+  // young card is never made old)
+  enum H2CardTag { H2CardDirty, H2CardYoung, H2CardOld };
+
   // If the current thread is relocating an object to H2, record cross-heap / cross-H2-region
   // reference metadata (region dependency or H2 card marking) for the reference slot `obj_field`.
   // No-op if relocation context is not active.
-  inline void check_for_cross_heap_cross_h2_region_ref(uint thread_id, HeapWord *obj, void *obj_field);
+  inline void check_for_cross_heap_cross_h2_region_ref(uint thread_id, HeapWord *obj, void *obj_field,
+                                                       H2CardTag tag = H2CardDirty);
 
   // Frees all unused regions
   void free_unused_regions(void);
@@ -272,6 +322,14 @@ public:
            "Thread %u corrupted group state.", thread_id);
     g.h1_addr = old_addr;
     g.h2_addr = new_addr;
+  }
+
+  // True while GC thread `thread_id` adjusts the fields of an object it
+  // moves to H2: check_for_cross_heap_cross_h2_region_ref() marks the H2
+  // cards of their backward references
+  bool thread_moves_object_to_h2(uint thread_id) const {
+    const H2GroupState& g = _group_state[thread_id];
+    return g.h2_addr != NULL && g.h1_addr != NULL;
   }
 
   // Disables region groupping (multi-threaded)

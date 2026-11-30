@@ -36,6 +36,8 @@
 #include "gc/shared/taskqueue.hpp"
 #include "memory/allocation.hpp"
 #include "oops/oopsHierarchy.hpp"
+#include "runtime/atomic.hpp"
+#include "utilities/growableArray.hpp"
 
 class AbstractGangTask;
 class G1CMBitMap;
@@ -73,6 +75,15 @@ class G1FullCollector : StackObj {
   ReferenceProcessorSubjectToDiscoveryMutator _is_subject_mutator;
 
   G1FullGCHeapRegionAttr _region_attr_table;
+
+  // TeraFullGCUseBackRefSets: this Full GC scans the back-reference sets
+  // instead of all of H2. _h2_pinned (indexed by region) marks the old
+  // regions it keeps in place; _h2_pinned_list lists them
+  bool                             _h2_use_sets;
+  bool*                            _h2_pinned;
+  GrowableArrayCHeap<uint, mtGC>*  _h2_pinned_list;
+  volatile size_t                  _h2_target_objects;   // marked from the target bitmap
+  double                           _h2_sort_ms;          // TeraHeapStatistics: h2_sort_adjust_slots()
 
 public:
   G1FullCollector(G1CollectedHeap* heap,
@@ -120,7 +131,16 @@ public:
 
   template<class T> static inline bool h2_should_trace(T* p, uint worker_id);
 
+  bool h2_uses_sets() const { return _h2_use_sets; }
+  bool is_h2_pinned(uint region_idx) const { return _h2_pinned != NULL && _h2_pinned[region_idx]; }
+  const GrowableArrayCHeap<uint, mtGC>* h2_pinned_list() const { return _h2_pinned_list; }
+  void add_h2_target_objects(size_t n) { Atomic::add(&_h2_target_objects, n); }
+
 private:
+#ifdef TERA_CARDS
+  // TeraHeapStatistics: the H2 cards by state, at the end of the Full GC
+  void print_h2_card_states();
+#endif
   void phase1_mark_live_objects();
   void phase2_prepare_compaction();
   void phase3_adjust_pointers();

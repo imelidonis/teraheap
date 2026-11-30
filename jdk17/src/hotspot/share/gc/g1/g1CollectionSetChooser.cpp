@@ -27,6 +27,11 @@
 #include "gc/g1/g1CollectionSetCandidates.hpp"
 #include "gc/g1/g1CollectionSetChooser.hpp"
 #include "gc/g1/heapRegionRemSet.hpp"
+#ifdef TERA_CONC_MARKING
+#include "gc/g1/g1TeraBackRefRemSet.hpp"
+#include "runtime/os.hpp"
+#include "utilities/ostream.hpp"
+#endif
 #include "gc/shared/space.inline.hpp"
 #include "runtime/atomic.hpp"
 #include "utilities/quickSort.hpp"
@@ -326,6 +331,130 @@ void G1CollectionSetChooser::prune(G1CollectionSetCandidates* candidates) {
   }
 }
 
+#ifdef TERA_CONC_MARKING
+// Statistics (TeraHeapStatistics): after marking, what the old regions
+// hold, split by what the candidate selection did with them: kept, pruned,
+// not a candidate because too much of the region is live H1 data
+// (G1MixedGCLiveThresholdPercent; labeled bytes do not count), or not a
+// candidate for another reason. Labeled: live bytes marked to move to H2.
+class G1TeraOldLiveStatsClosure : public HeapRegionClosure {
+public:
+  enum State { NotCandidate = 0, Kept = 1, Pruned = 2 };
+
+private:
+  struct Sum {
+    size_t regions, used, live, labeled, reclaimable;
+    Sum() : regions(0), used(0), live(0), labeled(0), reclaimable(0) { }
+    void add(HeapRegion* hr) {
+      regions++;
+      used += hr->used();
+      live += hr->live_bytes();
+      labeled += hr->h2_marked_bytes();
+      reclaimable += hr->reclaimable_bytes();
+    }
+  };
+  static const int num_buckets = 5;
+
+  const uint8_t* const _state;
+  Sum _kept, _pruned, _too_live, _other, _old;
+  Sum _share[num_buckets];      // old regions by labeled share of live
+  size_t _humongous, _humongous_used, _free;
+  int _set_lines;
+
+  static double mb(size_t bytes) { return (double) bytes / M; }
+
+  static int bucket(HeapRegion* hr) {
+    const size_t live = hr->live_bytes();
+    const size_t labeled = hr->h2_marked_bytes();
+    if (labeled == 0 || live == 0) {
+      return 0;
+    }
+    const size_t pct = labeled * 100 / live;
+    return pct < 25 ? 1 : (pct < 50 ? 2 : (pct < 75 ? 3 : 4));
+  }
+
+  const char* state_name(HeapRegion* hr) const {
+    switch (_state[hr->hrm_index()]) {
+      case Kept:   return "KEPT";
+      case Pruned: return "PRUNED";
+      default:
+        return G1CollectionSetChooser::region_occupancy_low_enough_for_evac(hr->live_bytes_excluding_h2()) ?
+               "OTHER" : "TOO_LIVE";
+    }
+  }
+
+  // Old regions with a large back-reference set: one line each
+  void print_set(HeapRegion* hr) {
+    if (!G1TeraBackRefs::is_enabled()) {
+      return;
+    }
+    const G1TeraBackRefCardSet* const set = G1TeraBackRefs::set_or_null(hr->hrm_index());
+    if (set == NULL || set->form() == G1TeraBackRefCardSet::Sparse || _set_lines >= 64) {
+      return;
+    }
+    _set_lines++;
+    const bool coarse = set->form() == G1TeraBackRefCardSet::Coarse;
+    thlog_or_tty->print_cr("[OLD_LIVE][SET] | REGION = %u | FORM = %s | H2_UNITS = " SIZE_FORMAT
+                           " | STATE = %s | USED_MB = %.1f | LIVE_MB = %.1f | LABELED_MB = %.1f | RECLAIMABLE_MB = %.1f",
+                           hr->hrm_index(), coarse ? "COARSE" : "REGIONS",
+                           coarse ? set->chunk_count() : set->region_count(), state_name(hr),
+                           mb(hr->used()), mb(hr->live_bytes()), mb(hr->h2_marked_bytes()), mb(hr->reclaimable_bytes()));
+  }
+
+  void print_sum(const char* name, const Sum& s) {
+    thlog_or_tty->print(" | %s = " SIZE_FORMAT " (USED_MB = %.1f, LIVE_MB = %.1f, LABELED_MB = %.1f, RECLAIMABLE_MB = %.1f)",
+                        name, s.regions, mb(s.used), mb(s.live), mb(s.labeled), mb(s.reclaimable));
+  }
+
+public:
+  G1TeraOldLiveStatsClosure(const uint8_t* state) :
+    _state(state), _humongous(0), _humongous_used(0), _free(0), _set_lines(0) { }
+
+  bool do_heap_region(HeapRegion* hr) {
+    if (hr->is_free()) {
+      _free++;
+    } else if (hr->is_humongous()) {
+      _humongous++;
+      _humongous_used += hr->used();
+    } else if (hr->is_old()) {
+      _old.add(hr);
+      _share[bucket(hr)].add(hr);
+      switch (_state[hr->hrm_index()]) {
+        case Kept:   _kept.add(hr); break;
+        case Pruned: _pruned.add(hr); break;
+        default:
+          if (G1CollectionSetChooser::region_occupancy_low_enough_for_evac(hr->live_bytes_excluding_h2())) {
+            _other.add(hr);
+          } else {
+            _too_live.add(hr);
+          }
+      }
+      print_set(hr);
+    }
+    return false;
+  }
+
+  void print() {
+    thlog_or_tty->print("[OLD_LIVE] | UPTIME_S = %.3f | LIVE_THRESHOLD_MB = %.1f",
+                        os::elapsedTime(), mb(G1CollectionSetChooser::mixed_gc_live_threshold_bytes()));
+    print_sum("OLD", _old);
+    print_sum("KEPT", _kept);
+    print_sum("PRUNED", _pruned);
+    print_sum("TOO_LIVE", _too_live);
+    print_sum("OTHER", _other);
+    thlog_or_tty->print_cr(" | HUMONGOUS = " SIZE_FORMAT " (USED_MB = %.1f) | FREE = " SIZE_FORMAT,
+                           _humongous, mb(_humongous_used), _free);
+    static const char* const names[num_buckets] = { "NONE", "UNDER_25", "UNDER_50", "UNDER_75", "75_OR_MORE" };
+    thlog_or_tty->print("[OLD_LIVE][LABELED_SHARE]");
+    for (int i = 0; i < num_buckets; i++) {
+      thlog_or_tty->print(" | %s = " SIZE_FORMAT " (LIVE_MB = %.1f, LABELED_MB = %.1f)",
+                          names[i], _share[i].regions, mb(_share[i].live), mb(_share[i].labeled));
+    }
+    thlog_or_tty->cr();
+  }
+};
+#endif
+
 G1CollectionSetCandidates* G1CollectionSetChooser::build(WorkGang* workers, uint max_num_regions) {
   uint num_workers = workers->active_workers();
   uint chunk_size = calculate_work_chunk_size(num_workers, max_num_regions);
@@ -334,8 +463,31 @@ G1CollectionSetCandidates* G1CollectionSetChooser::build(WorkGang* workers, uint
   workers->run_task(&cl, num_workers);
 
   G1CollectionSetCandidates* result = cl.get_sorted_candidates();
+#ifdef TERA_CONC_MARKING
+  // Statistics: which regions pruning drops
+  uint8_t* state = NULL;
+  if (EnableTeraHeap && TeraHeapStatistics) {
+    const uint n = G1CollectedHeap::heap()->max_reserved_regions();
+    state = NEW_C_HEAP_ARRAY(uint8_t, n, mtGC);
+    memset(state, G1TeraOldLiveStatsClosure::NotCandidate, n);
+    for (uint i = 0; i < result->num_regions(); i++) {
+      state[result->at(i)->hrm_index()] = G1TeraOldLiveStatsClosure::Pruned;
+    }
+  }
+#endif
   prune(result);
   result->verify();
+#ifdef TERA_CONC_MARKING
+  if (state != NULL) {
+    for (uint i = 0; i < result->num_regions(); i++) {
+      state[result->at(i)->hrm_index()] = G1TeraOldLiveStatsClosure::Kept;
+    }
+    G1TeraOldLiveStatsClosure stats(state);
+    G1CollectedHeap::heap()->heap_region_iterate(&stats);
+    stats.print();
+    FREE_C_HEAP_ARRAY(uint8_t, state);
+  }
+#endif
 
 
   return result;

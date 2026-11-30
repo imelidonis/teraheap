@@ -26,7 +26,10 @@ TARGET = $(addprefix bin/, \
 				 ClassInstance.class Test_CM_WeakRef.class Test_H2_CM_YoungInterrupt.class \
 				 Test_H2_FreePath_CM_YoungStorm.class Test_H2_DependencyList_Race.class \
 				 Test_H2_FreePath_CM_YoungStorm_Max_Frees.class Test_H2_FreePath_CM_YoungStorm_EdgeStress.class \
-				 Test_H2_HumongousBackRefsStress.class Test_TeraHeap_API.class)
+				 Test_H2_HumongousBackRefsStress.class Test_TeraHeap_API.class \
+				 Test_H2_BackRefSets.class Test_H2_GroupFreePath.class \
+				 Test_H2_FullGCSets.class Test_H2_MixedDeferExpensive.class \
+				 Test_H2_OccupancyFullGC.class Test_H2_FullGCCardState.class)
 
 .PHONY: header
 	   

@@ -37,6 +37,12 @@ ONLY_EVAC_TESTS=(
   "Test_H2_FreePath_CM_YoungStorm_EdgeStress"
   "Test_H2_DependencyList_Race"
   "Test_H2_HumongousBackRefsStress"
+  "Test_H2_BackRefSets"
+  "Test_H2_GroupFreePath"
+  "Test_H2_FullGCSets"
+  "Test_H2_MixedDeferExpensive"
+  "Test_H2_OccupancyFullGC"
+  "Test_H2_FullGCCardState"
 )
 
 # These tests exist only in full benchmark suite

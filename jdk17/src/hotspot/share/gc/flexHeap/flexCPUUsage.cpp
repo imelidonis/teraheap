@@ -28,7 +28,7 @@ static double read_thread_time(pid_t tid) {
   stats += 2;
 
   unsigned long long utime = 0, stime = 0;
-  sscanf(stats, "%*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu", &utime, &stime);
+  sscanf(stats, "%*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu", &utime, &stime);
 
   double cpu_time_secs = (utime + stime) / (double) sysconf(_SC_CLK_TCK);
 
